@@ -512,6 +512,8 @@ ADMIN_HELP = """🛠 <b>Admin buyruqlari</b>
 /export 2027-01 — oylik reyting CSV
 /referrals — eng ko'p taklif qilganlar
 /broadcast matn — hammaga (yoki xabarga reply)
+/backup — zaxira nusxani hozir yuborish
+/restore — league.db faylni shu izoh bilan yuborsangiz baza tiklanadi
 /ban ID, /unban ID"""
 
 
@@ -735,17 +737,107 @@ async def tick():
                 await bot.send_message(cfg.channel, "📅 <b>Hafta TOP-10</b>\n\n" + top_lines(rows))
             except Exception:
                 log.exception("Kanalga post yuborilmadi")
-    # kunlik zaxira nusxa (03:00)
-    if mins >= 3 * 60 and db.get_kv("backup") != t:
-        db.set_kv("backup", t)
-        path = os.path.join(tempfile.gettempdir(), f"league_{t}.db")
-        db.backup(path)
-        for a in cfg.admins:
-            try:
-                await bot.send_document(a, FSInputFile(path), caption=f"💾 league.db zaxira nusxasi ({t})")
-            except Exception:
-                pass
-        os.remove(path)
+    # zaxira nusxa: o'zgarish bo'lsa har soatda (Render bepul rejada disk yo'q)
+    await auto_backup()
+
+
+# ------------------------------------------------- zaxira / tiklash / keep-alive
+_last_backup = {"ts": 0.0, "sig": None}
+
+
+def _sig():
+    r = db.one("SELECT (SELECT COUNT(*) FROM users) u, (SELECT COUNT(*) FROM questions) q, "
+               "(SELECT COUNT(*) FROM attempts) a, (SELECT COALESCE(SUM(banned),0) FROM users) b, "
+               "(SELECT COALESCE(MAX(finished_at),0) FROM attempts) f, "
+               "(SELECT COUNT(*) FROM questions WHERE status!='queued') s")
+    return tuple(r)
+
+
+async def auto_backup(force=False):
+    if time.time() - _last_backup["ts"] < 3600 and not force:
+        return
+    sig = _sig()
+    if sig == _last_backup["sig"] and not force:
+        _last_backup["ts"] = time.time()
+        return
+    _last_backup["ts"], _last_backup["sig"] = time.time(), sig
+    if sig[0] == 0 and sig[1] == 0:
+        return  # bo'sh bazani zaxira qilib, yaxshisini bosib ketmaslik uchun
+    path = os.path.join(tempfile.gettempdir(), "league_backup.db")
+    db.backup(path)
+    for a in cfg.admins:
+        try:
+            m = await bot.send_document(a, FSInputFile(path, filename="league.db"),
+                                        caption=f"💾 league.db zaxira ({now():%Y-%m-%d %H:%M})",
+                                        disable_notification=True)
+            await bot.pin_chat_message(a, m.message_id, disable_notification=True)
+        except Exception:
+            log.exception("zaxira yuborilmadi")
+    os.remove(path)
+
+
+def _restore_from(path):
+    src = sqlite3.connect(path)
+    try:
+        src.backup(db.conn)
+    finally:
+        src.close()
+    db.init()
+
+
+async def auto_restore():
+    """Baza bo'sh bo'lsa, adminning pinlangan zaxira faylidan tiklaydi."""
+    if db.one("SELECT COUNT(*) c FROM users")["c"] or db.one("SELECT COUNT(*) c FROM questions")["c"]:
+        return
+    for a in cfg.admins:
+        try:
+            chat = await bot.get_chat(a)
+            pm = chat.pinned_message
+            if pm and pm.document and pm.document.file_name == "league.db":
+                path = os.path.join(tempfile.gettempdir(), "restore.db")
+                await bot.download(pm.document, destination=path)
+                _restore_from(path)
+                os.remove(path)
+                log.info("Baza pinlangan zaxiradan tiklandi")
+                await notify_admins("♻️ Baza oxirgi zaxiradan avtomatik tiklandi.")
+                return
+        except Exception:
+            log.exception("auto_restore xatosi")
+
+
+@admin.message(F.document & F.caption.regexp(r"^/restore\b"))
+async def cmd_restore(m: Message):
+    path = os.path.join(tempfile.gettempdir(), "restore.db")
+    await bot.download(m.document, destination=path)
+    try:
+        _restore_from(path)
+    except Exception as e:
+        await m.answer(f"❌ Tiklanmadi: {esc(str(e))}")
+        return
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+    await m.answer("✅ Baza tiklandi.")
+
+
+@admin.message(Command("backup"))
+async def cmd_backup(m: Message):
+    await auto_backup(force=True)
+
+
+async def start_keepalive():
+    """Render Web Service port kutadi; UptimeRobot shu manzilni ping qilib turadi."""
+    from aiohttp import web
+    app = web.Application()
+
+    async def ok(_):
+        return web.Response(text="ok")
+
+    app.router.add_get("/", ok)
+    app.router.add_get("/health", ok)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
 
 
 async def scheduler():
@@ -762,6 +854,8 @@ async def main():
     if not cfg.token or not cfg.admins:
         raise SystemExit(".env faylida BOT_TOKEN va ADMIN_IDS to'ldirilishi kerak")
     db.init()
+    await auto_restore()
+    await start_keepalive()
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(admin)
     dp.include_router(user)
