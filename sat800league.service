@@ -1,0 +1,13 @@
+[Unit]
+Description=SAT 800 League Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/sat800league
+ExecStart=/opt/sat800league/venv/bin/python bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

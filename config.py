@@ -1,0 +1,20 @@
+import os
+from dataclasses import dataclass
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+@dataclass
+class Config:
+    token: str = os.getenv("BOT_TOKEN", "")
+    admins: tuple = tuple(int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x)
+    channel: str = os.getenv("CHANNEL", "@sat_800")
+    open_time: str = os.getenv("OPEN_TIME", "20:00")
+    close_time: str = os.getenv("CLOSE_TIME", "23:59")
+    default_time: int = int(os.getenv("DEFAULT_TIME", "180"))
+    tz: str = os.getenv("TZ", "Asia/Tashkent")
+    db_path: str = os.getenv("DB_PATH", "league.db")
+
+
+cfg = Config()
