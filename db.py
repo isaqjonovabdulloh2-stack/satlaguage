@@ -1,7 +1,26 @@
+import logging
+import os
 import sqlite3
 from config import cfg
 
-conn = sqlite3.connect(cfg.db_path, isolation_level=None)  # autocommit
+log = logging.getLogger("league")
+
+
+def _connect():
+    path = cfg.db_path
+    folder = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(folder, exist_ok=True)  # /data papkasi yo'q bo'lsa yaratadi
+        return sqlite3.connect(path, isolation_level=None)  # autocommit
+    except (OSError, sqlite3.OperationalError) as e:
+        # Papkaga yozib bo'lmasa (masalan Render'da Disk ulanmagan) — vaqtinchalik joyga o'tadi
+        fallback = os.path.join(os.path.dirname(os.path.abspath(__file__)), "league.db")
+        log.warning("DB_PATH=%s ochilmadi (%s). Vaqtinchalik %s ishlatiladi. "
+                    "Deploy qilinganda ma'lumotlar O'CHIB KETADI!", path, e, fallback)
+        return sqlite3.connect(fallback, isolation_level=None)
+
+
+conn = _connect()
 conn.row_factory = sqlite3.Row
 conn.execute("PRAGMA journal_mode=WAL")
 
