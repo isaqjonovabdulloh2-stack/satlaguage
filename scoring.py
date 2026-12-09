@@ -4,7 +4,7 @@ from fractions import Fraction
 
 
 def calc_points(limit: int, elapsed: float, streak: int):
-    """To'g'ri javob uchun (base, speed, streak_bonus)."""
+    """Return (base, speed, streak_bonus) for a correct answer."""
     remaining = max(0.0, limit - elapsed)
     speed = int(50 * remaining / limit + 0.5)
     bonus = min(5 * (streak - 1), 25) if streak >= 2 else 0
@@ -33,7 +33,7 @@ def _terminating(fr: Fraction) -> bool:
 
 
 def check_grid(given: str, accepted) -> bool:
-    """3/4, 0.75, .75, 0,75 bir xil. 2/3 ga .666 va .667 ham to'g'ri, 0.67 esa noto'g'ri."""
+    """3/4, 0.75, .75, 0,75 are equivalent. For 2/3, .666 and .667 are accepted, while 0.67 is not."""
     g = _parse(given)
     if not g:
         return False
