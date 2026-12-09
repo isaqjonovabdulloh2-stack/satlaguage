@@ -10,13 +10,13 @@ def _connect():
     path = cfg.db_path
     folder = os.path.dirname(os.path.abspath(path))
     try:
-        os.makedirs(folder, exist_ok=True)  # /data papkasi yo'q bo'lsa yaratadi
+        os.makedirs(folder, exist_ok=True)  # create directory if it does not exist (e.g., /data)
         return sqlite3.connect(path, isolation_level=None)  # autocommit
     except (OSError, sqlite3.OperationalError) as e:
-        # Papkaga yozib bo'lmasa (masalan Render'da Disk ulanmagan) — vaqtinchalik joyga o'tadi
+        # Fallback if directory is not writable (e.g., Render without a persistent disk)
         fallback = os.path.join(os.path.dirname(os.path.abspath(__file__)), "league.db")
-        log.warning("DB_PATH=%s ochilmadi (%s). Vaqtinchalik %s ishlatiladi. "
-                    "Deploy qilinganda ma'lumotlar O'CHIB KETADI!", path, e, fallback)
+        log.warning("Failed to open DB_PATH=%s (%s). Using temporary %s. "
+                    "Data WILL BE LOST on redeploy!", path, e, fallback)
         return sqlite3.connect(fallback, isolation_level=None)
 
 
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS questions(
     kind TEXT NOT NULL,            -- photo | text
     file_id TEXT,
     body TEXT,
-    answers TEXT NOT NULL,         -- "B" yoki "3/4; 0.75"
+    answers TEXT NOT NULL,         -- "B" or "3/4; 0.75"
     time_limit INTEGER NOT NULL,
     solution_url TEXT,
     status TEXT NOT NULL DEFAULT 'queued',  -- queued | open | closed | skipped
