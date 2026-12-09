@@ -37,17 +37,17 @@ _tasks = set()
 esc = html.escape
 MEDALS = ["🥇", "🥈", "🥉"]
 
-RULES = """📜 <b>Musobaqa nizomi</b>
+RULES = """📜 <b>Competition Rules</b>
 
-1. Ishtirok bepul. Bir kishi faqat bitta Telegram akkaunt bilan qatnashadi. Ikkinchi akkaunt aniqlansa, ikkala akkaunt ham chetlatiladi.
-2. Qatnashish sharti — {channel} kanaliga obuna bo'lish.
-3. Har bir savolga bitta urinish beriladi. «Boshlash» bosilgandan keyin taymer to'xtatilmaydi.
-4. Savolni va javobni tarqatish, shuningdek AI yoki boshqa odam yordamidan foydalanish taqiqlanadi. Shubhali natijalar tekshiriladi.
-5. Oylik TOP-20 finalga taklif qilinadi. Finalda shaxs hujjat bilan tasdiqlanadi.
-6. G'olib final mock natijasi bo'yicha aniqlanadi. Tashkilotchining qarori yakuniy hisoblanadi.
-7. Tashkilotchi qoidalarni faqat yangi mavsum boshlanishidan oldin o'zgartirishi mumkin.
+1. Participation is free. Each person may compete with only one Telegram account. If a second account is detected, both accounts will be disqualified.
+2. You must subscribe to {channel} to participate.
+3. Each question allows one attempt. Once you press "Start", the timer cannot be paused.
+4. Sharing questions or answers, as well as using AI or help from another person, is prohibited. Suspicious results will be reviewed.
+5. Monthly TOP-20 players will be invited to the final. Identity verification with an ID document is required at the final.
+6. The winner is determined by the final mock score. The organizer's decision is final.
+7. The organizer may change the rules only before a new season begins.
 
-Kirish to'lovi olinmaydi, mukofot faqat tashkilotchi yoki homiy hisobidan beriladi."""
+No entry fee is charged; prizes are funded solely by the organizer or sponsors."""
 
 
 # ----------------------------------------------------------------- helpers
@@ -82,7 +82,7 @@ def fmt_time(sec):
 
 def fmt_dur(sec):
     m, s = divmod(int(sec), 60)
-    return f"{m} daqiqa" + (f" {s} soniya" if s else "") if m else f"{s} soniya"
+    return f"{m} min" + (f" {s} sec" if s else "") if m else f"{s} sec"
 
 
 def channel_link():
@@ -109,7 +109,7 @@ def week_bounds(d=None):
 
 
 async def broadcast(user_ids, send):
-    """Soniyasiga ~20 ta xabar (Telegram limiti ichida)."""
+    """~20 messages per second (within Telegram rate limits)."""
     ok = 0
     for uid in user_ids:
         for _ in range(3):
@@ -122,7 +122,7 @@ async def broadcast(user_ids, send):
             except (TelegramForbiddenError, TelegramBadRequest):
                 break
             except Exception:
-                log.exception("broadcast xatosi")
+                log.exception("Broadcast error")
                 break
         await asyncio.sleep(0.05)
     return ok
@@ -172,7 +172,7 @@ def top_lines(rows, medals=True):
     out = []
     for i, r in enumerate(rows, 1):
         mark = MEDALS[i - 1] if medals and i <= 3 else f"{i}."
-        out.append(f"{mark} {esc(r['full_name'])} — {r['pts']} ball")
+        out.append(f"{mark} {esc(r['full_name'])} — {r['pts']} pts")
     return "\n".join(out)
 
 
@@ -186,8 +186,8 @@ def question_markup(qr, active=True):
 
 async def send_question(chat_id, qr, remaining=None, active=True):
     limit = remaining if remaining is not None else qr["time_limit"]
-    head = f"📝 <b>Kunlik savol</b> — {qr['qdate']}\n⏱ Vaqt: {fmt_dur(limit)}\n"
-    head += "Javobni tugma bilan tanlang." if is_mcq(qr) else "✍️ Javobni yozib yuboring (son, kasr yoki o'nli kasr)."
+    head = f"📝 <b>Daily Question</b> — {qr['qdate']}\n⏱ Time: {fmt_dur(limit)}\n"
+    head += "Choose your answer using the buttons." if is_mcq(qr) else "✍️ Type your answer (integer, fraction, or decimal)."
     kb = question_markup(qr, active)
     if qr["kind"] == "photo":
         extra = f"\n\n{esc(qr['body'])}" if qr["body"] else ""
@@ -199,17 +199,17 @@ async def send_question(chat_id, qr, remaining=None, active=True):
 async def open_question(qr):
     db.run("UPDATE questions SET status='open', opened_at=? WHERE id=?", (time.time(), qr["id"]))
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="▶️ Boshlash", callback_data=f"start:{qr['id']}")]])
-    text = (f"🔥 <b>SAT 800 League</b>\n\nBugungi savol ({qr['qdate']}) tayyor — Module 2 darajasi.\n"
-            f"⏱ Vaqt: {fmt_dur(qr['time_limit'])}. Savol {cfg.close_time} gacha ochiq.\n"
-            "Bitta urinish. «Boshlash»ni bosganingizda shaxsiy taymer ishga tushadi.")
+        InlineKeyboardButton(text="▶️ Start", callback_data=f"start:{qr['id']}")]])
+    text = (f"🔥 <b>SAT 800 League</b>\n\nToday's question ({qr['qdate']}) is ready — Module 2 level.\n"
+            f"⏱ Time: {fmt_dur(qr['time_limit'])}. Open until {cfg.close_time}.\n"
+            "One attempt only. Your personal timer starts when you press \"Start\".")
     ids = [r["tg_id"] for r in db.q("SELECT tg_id FROM users WHERE banned=0")]
 
     async def send(uid):
         await bot.send_message(uid, text, reply_markup=kb)
 
     bg(broadcast(ids, send))
-    log.info("Savol #%s ochildi (%d kishiga)", qr["id"], len(ids))
+    log.info("Question #%s opened (%d users)", qr["id"], len(ids))
 
 
 async def close_question(qr):
@@ -218,20 +218,20 @@ async def close_question(qr):
     db.run("UPDATE questions SET status='closed', closed_at=?, forced=0 WHERE id=?", (time.time(), qr["id"]))
     qr = db.one("SELECT * FROM questions WHERE id=?", (qr["id"],))
     top = daily_top(qr["id"], 3)
-    text = f"🔒 <b>Savol yopildi</b> ({qr['qdate']})\n\n✅ To'g'ri javob: <b>{esc(' yoki '.join(accepted(qr)))}</b>"
+    text = f"🔒 <b>Question Closed</b> ({qr['qdate']})\n\n✅ Correct answer: <b>{esc(' or '.join(accepted(qr)))}</b>"
     if top:
-        text += "\n\n🏆 <b>Kunlik TOP-3</b>\n" + "\n".join(
-            f"{MEDALS[i]} {esc(r['full_name'])} — {r['points']} ball ({fmt_time(r['time_spent'])})"
+        text += "\n\n🏆 <b>Daily TOP-3</b>\n" + "\n".join(
+            f"{MEDALS[i]} {esc(r['full_name'])} — {r['points']} pts ({fmt_time(r['time_spent'])})"
             for i, r in enumerate(top))
     if qr["solution_url"]:
-        text += f"\n\n📹 Yechim: {esc(qr['solution_url'])}"
+        text += f"\n\n📹 Solution: {esc(qr['solution_url'])}"
     ids = [r["tg_id"] for r in db.q("SELECT tg_id FROM users WHERE banned=0")]
 
     async def send(uid):
         await bot.send_message(uid, text, disable_web_page_preview=False)
 
     bg(broadcast(ids, send))
-    log.info("Savol #%s yopildi", qr["id"])
+    log.info("Question #%s closed", qr["id"])
 
 
 def finalize(att, qr, answer, correct, elapsed):
@@ -255,21 +255,21 @@ def finalize(att, qr, answer, correct, elapsed):
 
 async def deliver_result(uid, qr, res, timed_out=False):
     if timed_out:
-        await bot.send_message(uid, "⏰ <b>Vaqt tugadi.</b> Bu savol uchun 0 ball, streak nolga tushdi.\n"
-                                    f"To'g'ri javob {cfg.close_time} da e'lon qilinadi.")
+        await bot.send_message(uid, "⏰ <b>Time's up.</b> 0 points for this question, streak reset to 0.\n"
+                                    f"The correct answer will be posted at {cfg.close_time}.")
         return
     if res["points"] == 0:
-        await bot.send_message(uid, "❌ <b>Noto'g'ri javob.</b> 0 ball, streak nolga tushdi.\n"
-                                    f"To'g'ri javob {cfg.close_time} da e'lon qilinadi.")
+        await bot.send_message(uid, "❌ <b>Incorrect answer.</b> 0 points, streak reset to 0.\n"
+                                    f"The correct answer will be posted at {cfg.close_time}.")
         return
     u = db.one("SELECT full_name FROM users WHERE tg_id=?", (uid,))
     rank = daily_rank(qr["id"], uid)
-    text = (f"✅ <b>To'g'ri!</b>\n\n💯 Javob: {res['base']}\n⚡ Tezlik: +{res['speed']}\n"
-            f"🔥 Streak ({res['streak']} kun): +{res['bonus']}\n\n<b>Jami: {res['points']} ball</b>\n"
-            f"⏱ Vaqt: {fmt_time(res['elapsed'])} · Hozirgi kunlik o'rin: #{rank}")
+    text = (f"✅ <b>Correct!</b>\n\n💯 Base: {res['base']}\n⚡ Speed: +{res['speed']}\n"
+            f"🔥 Streak ({res['streak']}d): +{res['bonus']}\n\n<b>Total: {res['points']} pts</b>\n"
+            f"⏱ Time: {fmt_time(res['elapsed'])} · Current daily rank: #{rank}")
     await bot.send_message(uid, text)
     png = make_card(u["full_name"], qr["qdate"], res["elapsed"], res["points"], rank, res["streak"])
-    await bot.send_photo(uid, BufferedInputFile(png, "card.png"), caption="📲 Story'ga qo'ying va do'stlaringizni chaqiring!")
+    await bot.send_photo(uid, BufferedInputFile(png, "card.png"), caption="📲 Share to your Story and challenge your friends!")
 
 
 async def process_answer(uid, att, qr, answer):
@@ -296,10 +296,10 @@ class Rename(StatesGroup):
 
 
 def welcome():
-    return ("🏆 <b>SAT 800 League</b>\n\nHar kuni 20:00 da bitta qiyin SAT Math savoli. Oy oxirida TOP-20 hard mock yozadi.\n\n"
-            "/today — bugungi savol\n/me — mening natijam\n/top — oylik TOP-20\n/week — haftalik TOP-10\n"
-            "/invite — taklif havolasi\n/rules — qoidalar\n/name — ismni o'zgartirish\n\n"
-            f"Qatnashish uchun {cfg.channel} kanaliga obuna bo'ling: {channel_link()}")
+    return ("🏆 <b>SAT 800 League</b>\n\nOne challenging SAT Math question every day at 20:00. TOP-20 take a hard mock at the end of the month.\n\n"
+            "/today — today's question\n/me — my stats\n/top — monthly TOP-20\n/week — weekly TOP-10\n"
+            "/invite — invite link\n/rules — rules\n/name — change name\n\n"
+            f"Subscribe to {cfg.channel} to participate: {channel_link()}")
 
 
 @user.message(Command("start"))
@@ -307,21 +307,21 @@ async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
     await state.clear()
     u = db.one("SELECT * FROM users WHERE tg_id=?", (m.from_user.id,))
     if u:
-        return await m.answer("Qaytganingiz bilan! 👋\n\n" + welcome())
+        return await m.answer("Welcome back! 👋\n\n" + welcome())
     ref = None
     if command.args and command.args.startswith("ref_") and command.args[4:].isdigit():
         ref = int(command.args[4:])
     await state.update_data(ref=ref)
     await state.set_state(Reg.name)
-    await m.answer("Xush kelibsiz! Ro'yxatdan o'tish uchun <b>ism-familiyangizni</b> yozing:")
+    await m.answer("Welcome! Please enter your <b>full name</b> to register:")
 
 
 @user.message(Command("name"))
 async def cmd_name(m: Message, state: FSMContext):
     if not db.one("SELECT 1 FROM users WHERE tg_id=?", (m.from_user.id,)):
-        return await m.answer("Avval /start bosing.")
+        return await m.answer("Please press /start first.")
     await state.set_state(Rename.name)
-    await m.answer("Yangi ism-familiyangizni yozing:")
+    await m.answer("Enter your new full name:")
 
 
 @user.message(Command("rules"))
@@ -336,32 +336,32 @@ def valid_name(t):
 @user.message(Reg.name, F.text)
 async def reg_name(m: Message, state: FSMContext):
     if not valid_name(m.text):
-        return await m.answer("Iltimos, ism-familiyangizni to'liq yozing (3–60 belgi).")
+        return await m.answer("Please enter your full name (3–60 characters).")
     ref = (await state.get_data()).get("ref")
     if ref == m.from_user.id or not db.one("SELECT 1 FROM users WHERE tg_id=?", (ref,)):
         ref = None
     db.run("INSERT OR IGNORE INTO users(tg_id, full_name, username, referrer_id, created_at) VALUES(?,?,?,?,?)",
            (m.from_user.id, m.text.strip(), m.from_user.username, ref, time.time()))
     await state.clear()
-    await m.answer("✅ Ro'yxatdan o'tdingiz!\n\n" + welcome())
+    await m.answer("✅ You are registered!\n\n" + welcome())
 
 
 @user.message(Rename.name, F.text)
 async def rename(m: Message, state: FSMContext):
     if not valid_name(m.text):
-        return await m.answer("Iltimos, ism-familiyangizni to'liq yozing (3–60 belgi).")
+        return await m.answer("Please enter your full name (3–60 characters).")
     db.run("UPDATE users SET full_name=? WHERE tg_id=?", (m.text.strip(), m.from_user.id))
     await state.clear()
-    await m.answer("✅ Ism yangilandi.")
+    await m.answer("✅ Name updated.")
 
 
 async def need_user(m: Message):
     u = db.one("SELECT * FROM users WHERE tg_id=?", (m.from_user.id,))
     if not u:
-        await m.answer("Avval /start bosib ro'yxatdan o'ting.")
+        await m.answer("Please press /start to register first.")
         return None
     if u["banned"]:
-        await m.answer("Siz musobaqadan chetlatilgansiz.")
+        await m.answer("You are disqualified from the competition.")
         return None
     return u
 
@@ -372,13 +372,13 @@ async def cmd_today(m: Message):
         return
     qr = db.one("SELECT * FROM questions WHERE status='open' ORDER BY qdate DESC LIMIT 1")
     if not qr:
-        return await m.answer(f"Hozir ochiq savol yo'q. Savol har kuni {cfg.open_time} da chiqadi.")
+        return await m.answer(f"No open question right now. New questions open daily at {cfg.open_time}.")
     att = db.one("SELECT * FROM attempts WHERE question_id=? AND user_id=?", (qr["id"], m.from_user.id))
     if att and att["finished_at"]:
-        return await m.answer("Siz bugungi savolga allaqachon javob bergansiz. ✅")
+        return await m.answer("You have already answered today's question. ✅")
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="▶️ Boshlash", callback_data=f"start:{qr['id']}")]])
-    await m.answer(f"📝 Bugungi savol tayyor. Vaqt: {fmt_dur(qr['time_limit'])}.", reply_markup=kb)
+        InlineKeyboardButton(text="▶️ Start", callback_data=f"start:{qr['id']}")]])
+    await m.answer(f"📝 Today's question is ready. Time: {fmt_dur(qr['time_limit'])}.", reply_markup=kb)
 
 
 @user.callback_query(F.data.startswith("start:"))
@@ -387,19 +387,19 @@ async def cb_start(c: CallbackQuery):
     qid = int(c.data.split(":")[1])
     u = db.one("SELECT * FROM users WHERE tg_id=?", (uid,))
     if not u:
-        return await c.answer("Avval botda /start bosib ro'yxatdan o'ting.", show_alert=True)
+        return await c.answer("Please press /start in the bot to register first.", show_alert=True)
     if u["banned"]:
-        return await c.answer("Siz chetlatilgansiz.", show_alert=True)
+        return await c.answer("You are disqualified.", show_alert=True)
     qr = db.one("SELECT * FROM questions WHERE id=?", (qid,))
     if not qr or qr["status"] != "open":
-        return await c.answer("Bu savol yopilgan.", show_alert=True)
+        return await c.answer("This question is closed.", show_alert=True)
     if not await subscribed(uid):
-        await c.answer("Avval kanalga obuna bo'ling.", show_alert=True)
-        return await c.message.answer(f"Savolni ochish uchun {cfg.channel} kanaliga obuna bo'ling: {channel_link()}\n"
-                                      "Obuna bo'lgach «Boshlash»ni qayta bosing.")
+        await c.answer("Please subscribe to the channel first.", show_alert=True)
+        return await c.message.answer(f"To open the question, subscribe to {cfg.channel}: {channel_link()}\n"
+                                      "Once subscribed, press \"Start\" again.")
     att = db.one("SELECT * FROM attempts WHERE question_id=? AND user_id=?", (qid, uid))
     if att and att["finished_at"]:
-        return await c.answer("Siz bu savolga allaqachon javob bergansiz.", show_alert=True)
+        return await c.answer("You have already answered this question.", show_alert=True)
     if not att:
         try:
             db.run("INSERT INTO attempts(question_id, user_id, started_at) VALUES(?,?,?)", (qid, uid, time.time()))
@@ -418,9 +418,9 @@ async def cb_ans(c: CallbackQuery):
     att = db.one("SELECT * FROM attempts WHERE question_id=? AND user_id=?", (int(qid), uid))
     qr = db.one("SELECT * FROM questions WHERE id=?", (int(qid),))
     if not att or not qr:
-        return await c.answer("Avval «Boshlash»ni bosing.", show_alert=True)
+        return await c.answer("Please press \"Start\" first.", show_alert=True)
     if att["finished_at"]:
-        return await c.answer("Siz allaqachon javob bergansiz.", show_alert=True)
+        return await c.answer("You have already submitted an answer.", show_alert=True)
     await c.answer()
     try:
         await c.message.edit_reply_markup(reply_markup=None)
@@ -441,7 +441,7 @@ async def grid_answer(m: Message, state: FSMContext):
         return
     qr = db.one("SELECT * FROM questions WHERE id=?", (att["question_id"],))
     if is_mcq(qr):
-        return await m.answer("Bu savolga javobni A–D tugmalari bilan bering.")
+        return await m.answer("Please select your answer using the A–D buttons.")
     await process_answer(uid, att, qr, m.text)
 
 
@@ -462,8 +462,8 @@ async def cmd_me(m: Message):
     if last and last["qdate"] >= (now().date() - timedelta(days=1)).isoformat():
         streak = last["streak"]
     refs = db.one("SELECT COUNT(*) c FROM users WHERE referrer_id=?", (uid,))["c"]
-    await m.answer(f"👤 <b>Mening natijam</b> ({prefix})\n\nOylik ball: <b>{pts}</b>\nO'rin: <b>{rank}</b>\n"
-                   f"Streak: <b>{streak}</b> kun\nTaklif qilganlar: <b>{refs}</b>")
+    await m.answer(f"👤 <b>My Stats</b> ({prefix})\n\nMonthly points: <b>{pts}</b>\nRank: <b>{rank}</b>\n"
+                   f"Streak: <b>{streak}</b> days\nReferrals: <b>{refs}</b>")
 
 
 @user.message(Command("top"))
@@ -472,11 +472,11 @@ async def cmd_top(m: Message):
         return
     rows = ranking(*month_bounds(now().strftime("%Y-%m")))
     if not rows:
-        return await m.answer("Reyting hali bo'sh.")
-    text = "🏆 <b>Oylik TOP-20</b>\n\n" + top_lines(rows[:20])
+        return await m.answer("Leaderboard is empty.")
+    text = "🏆 <b>Monthly TOP-20</b>\n\n" + top_lines(rows[:20])
     for i, r in enumerate(rows, 1):
         if r["tg_id"] == m.from_user.id and i > 20:
-            text += f"\n…\n{i}. Siz — {r['pts']} ball"
+            text += f"\n…\n{i}. You — {r['pts']} pts"
     await m.answer(text)
 
 
@@ -485,7 +485,7 @@ async def cmd_week(m: Message):
     if not await need_user(m):
         return
     rows = ranking(*week_bounds(), limit=10)
-    await m.answer("📅 <b>Hafta TOP-10</b>\n\n" + top_lines(rows) if rows else "Bu hafta hali natija yo'q.")
+    await m.answer("📅 <b>Weekly TOP-10</b>\n\n" + top_lines(rows) if rows else "No results this week yet.")
 
 
 @user.message(Command("invite"))
@@ -493,27 +493,27 @@ async def cmd_invite(m: Message):
     if not await need_user(m):
         return
     link = await create_start_link(bot, f"ref_{m.from_user.id}")
-    await m.answer(f"🔗 Sizning shaxsiy havolangiz:\n{link}\n\nOy oxirida eng ko'p odam taklif qilganga sovg'a! "
-                   "(Takliflar ballga qo'shilmaydi.)")
+    await m.answer(f"🔗 Your personal invite link:\n{link}\n\nPrize at the end of the month for the most referrals! "
+                   "(Referrals do not add points.)")
 
 
 # -------------------------------------------------------------- admin side
-ADMIN_HELP = """🛠 <b>Admin buyruqlari</b>
-/add — savol qo'shish (rasmga izoh): <code>/add 2027-01-05 | B | 180</code>
+ADMIN_HELP = """🛠 <b>Admin Commands</b>
+/add — add question (photo caption): <code>/add 2027-01-05 | B | 180</code>
    grid-in: <code>/add next | 3/4; 0.75 | 240</code>
-   matnli savol: 1-qatorga /add ..., keyingi qatorlarga matn
-/queue — navbatdagi savollar
-/preview ID — savolni ko'rish
-/del ID — o'chirish
-/sol ID havola — yechim videosi
-/post_now ID — hozir ochish (test)
-/close_now — ochiq savolni yopish
-/stats — statistika
-/export 2027-01 — oylik reyting CSV
-/referrals — eng ko'p taklif qilganlar
-/broadcast matn — hammaga (yoki xabarga reply)
-/backup — zaxira nusxani hozir yuborish
-/restore — league.db faylni shu izoh bilan yuborsangiz baza tiklanadi
+   text question: /add ... on line 1, question text on following lines
+/queue — queued questions
+/preview ID — preview question
+/del ID — delete question
+/sol ID url — solution video link
+/post_now ID — open now (test)
+/close_now — close open question
+/stats — statistics
+/export 2027-01 — export monthly ranking CSV
+/referrals — top referrers
+/broadcast text — message all users (or reply to a message)
+/backup — send backup now
+/restore — send league.db with caption /restore to restore database
 /ban ID, /unban ID"""
 
 
@@ -536,7 +536,7 @@ async def add_question(m: Message):
     first, _, rest = raw.partition("\n")
     args = first.split(None, 1)[1] if len(first.split(None, 1)) > 1 else ""
     parts = [p.strip() for p in args.split("|")]
-    usage = "Format: <code>/add 2027-01-05 | B | 180</code> (sana yoki next | javob | soniya)"
+    usage = "Format: <code>/add 2027-01-05 | B | 180</code> (date or next | answer | seconds)"
     if len(parts) < 2 or not parts[1]:
         return await m.answer(usage)
     try:
@@ -545,16 +545,16 @@ async def add_question(m: Message):
     except ValueError:
         return await m.answer(usage)
     if db.one("SELECT 1 FROM questions WHERE qdate=?", (d,)):
-        return await m.answer(f"❌ {d} sanasiga savol allaqachon qo'shilgan.")
+        return await m.answer(f"❌ A question for {d} already exists.")
     if m.photo:
         kind, fid, body = "photo", m.photo[-1].file_id, rest.strip()
     elif rest.strip():
         kind, fid, body = "text", None, rest.strip()
     else:
-        return await m.answer("Savol rasmini yuboring (izohda /add ...) yoki keyingi qatorlarga matn yozing.")
+        return await m.answer("Send a question photo (with /add ... caption) or write the question text on the following lines.")
     cur = db.run("INSERT INTO questions(qdate, kind, file_id, body, answers, time_limit) VALUES(?,?,?,?,?,?)",
                  (d, kind, fid, body, parts[1], limit))
-    await m.answer(f"✅ Savol #{cur.lastrowid} qo'shildi: {d} | {parts[1]} | {limit}s\n/preview {cur.lastrowid}")
+    await m.answer(f"✅ Question #{cur.lastrowid} added: {d} | {parts[1]} | {limit}s\n/preview {cur.lastrowid}")
 
 
 @admin.message(F.photo & F.caption.regexp(r"^/add\b"))
@@ -575,10 +575,10 @@ def arg_id(cmd: CommandObject):
 async def a_queue(m: Message):
     rows = db.q("SELECT * FROM questions WHERE status IN ('queued','open') ORDER BY qdate LIMIT 45")
     if not rows:
-        return await m.answer("Navbat bo'sh. Savol qo'shing: /add")
+        return await m.answer("Queue is empty. Add a question: /add")
     lines = [f"#{r['id']} · {r['qdate']} · {r['answers']} · {r['time_limit']}s · {r['status']}"
              f"{' · 📹' if r['solution_url'] else ''}" for r in rows]
-    await m.answer("📋 <b>Navbat</b>\n" + "\n".join(lines) + f"\n\nZaxira: {sum(r['status']=='queued' for r in rows)} kun")
+    await m.answer("📋 <b>Queue</b>\n" + "\n".join(lines) + f"\n\nReserve: {sum(r['status']=='queued' for r in rows)} days")
 
 
 @admin.message(Command("preview"))
@@ -587,7 +587,7 @@ async def a_preview(m: Message, command: CommandObject):
     if not qr:
         return await m.answer("Format: /preview ID")
     await send_question(m.chat.id, qr)
-    await m.answer(f"Javob: <b>{esc(qr['answers'])}</b> · {qr['qdate']} · {qr['status']}")
+    await m.answer(f"Answer: <b>{esc(qr['answers'])}</b> · {qr['qdate']} · {qr['status']}")
 
 
 @admin.message(Command("del"))
@@ -596,18 +596,18 @@ async def a_del(m: Message, command: CommandObject):
     if not qid or not db.one("SELECT 1 FROM questions WHERE id=?", (qid,)):
         return await m.answer("Format: /del ID")
     if db.one("SELECT 1 FROM attempts WHERE question_id=?", (qid,)):
-        return await m.answer("❌ Bu savolga javob berilgan, o'chirib bo'lmaydi.")
+        return await m.answer("❌ Cannot delete: this question already has attempts.")
     db.run("DELETE FROM questions WHERE id=?", (qid,))
-    await m.answer("🗑 O'chirildi.")
+    await m.answer("🗑 Deleted.")
 
 
 @admin.message(Command("sol"))
 async def a_sol(m: Message, command: CommandObject):
     p = (command.args or "").split()
     if len(p) != 2 or not p[0].isdigit():
-        return await m.answer("Format: /sol ID havola")
+        return await m.answer("Format: /sol ID url")
     db.run("UPDATE questions SET solution_url=? WHERE id=?", (p[1], int(p[0])))
-    await m.answer("✅ Yechim havolasi saqlandi.")
+    await m.answer("✅ Solution link saved.")
 
 
 @admin.message(Command("post_now"))
@@ -616,10 +616,10 @@ async def a_post_now(m: Message, command: CommandObject):
     if not qr:
         return await m.answer("Format: /post_now ID")
     if qr["status"] == "open":
-        return await m.answer("Bu savol allaqachon ochiq.")
+        return await m.answer("This question is already open.")
     db.run("UPDATE questions SET forced=1 WHERE id=?", (qr["id"],))
     await open_question(qr)
-    await m.answer("▶️ Savol ochildi. Yopish: /close_now")
+    await m.answer("▶️ Question opened. Close with: /close_now")
 
 
 @admin.message(Command("close_now"))
@@ -627,7 +627,7 @@ async def a_close_now(m: Message):
     rows = db.q("SELECT * FROM questions WHERE status='open'")
     for r in rows:
         await close_question(r)
-    await m.answer(f"🔒 Yopildi: {len(rows)} ta savol.")
+    await m.answer(f"🔒 Closed: {len(rows)} question(s).")
 
 
 @admin.message(Command("stats"))
@@ -640,8 +640,8 @@ async def a_stats(m: Message):
         subs = await bot.get_chat_member_count(cfg.channel)
     except Exception:
         subs = "?"
-    await m.answer(f"📊 <b>Statistika</b>\nFoydalanuvchilar: {users} (chetlatilgan: {banned})\n"
-                   f"Bugungi ishtirok: {part}\nKanal obunachilari: {subs}")
+    await m.answer(f"📊 <b>Statistics</b>\nUsers: {users} (banned: {banned})\n"
+                   f"Today's participants: {part}\nChannel members: {subs}")
 
 
 @admin.message(Command("export"))
@@ -654,15 +654,15 @@ async def a_export(m: Message, command: CommandObject):
     for i, r in enumerate(rows, 1):
         w.writerow([i, r["tg_id"], r["full_name"], r["username"] or "", r["pts"], r["cor"], round(r["tm"])])
     data = ("\ufeff" + buf.getvalue()).encode("utf-8")
-    await m.answer_document(BufferedInputFile(data, f"ranking_{prefix}.csv"), caption=f"{prefix}: {len(rows)} ishtirokchi")
+    await m.answer_document(BufferedInputFile(data, f"ranking_{prefix}.csv"), caption=f"{prefix}: {len(rows)} participants")
 
 
 @admin.message(Command("referrals"))
 async def a_referrals(m: Message):
     rows = db.q("""SELECT r.full_name, COUNT(*) c FROM users u JOIN users r ON r.tg_id=u.referrer_id
                    GROUP BY r.tg_id ORDER BY c DESC LIMIT 20""")
-    await m.answer("🔗 <b>Eng ko'p taklif qilganlar</b>\n" + (
-        "\n".join(f"{i}. {esc(r['full_name'])} — {r['c']}" for i, r in enumerate(rows, 1)) or "Hali yo'q"))
+    await m.answer("🔗 <b>Top Referrers</b>\n" + (
+        "\n".join(f"{i}. {esc(r['full_name'])} — {r['c']}" for i, r in enumerate(rows, 1)) or "None yet"))
 
 
 @admin.message(Command("broadcast"))
@@ -679,35 +679,35 @@ async def a_broadcast(m: Message, command: CommandObject):
         async def send(uid):
             await bot.send_message(uid, text)
     else:
-        return await m.answer("Format: /broadcast matn (yoki xabarga reply qiling)")
+        return await m.answer("Format: /broadcast text (or reply to a message)")
     bg(broadcast(ids, send))
-    await m.answer(f"📣 {len(ids)} kishiga yuborish boshlandi.")
+    await m.answer(f"📣 Sending to {len(ids)} users started.")
 
 
 @admin.message(Command("ban", "unban"))
 async def a_ban(m: Message, command: CommandObject):
     uid = arg_id(command)
     if not uid:
-        return await m.answer("Format: /ban ID yoki /unban ID")
+        return await m.answer("Format: /ban ID or /unban ID")
     db.run("UPDATE users SET banned=? WHERE tg_id=?", (1 if command.command == "ban" else 0, uid))
-    await m.answer("✅ Bajarildi.")
+    await m.answer("✅ Done.")
 
 
 # --------------------------------------------------------------- scheduler
 async def tick():
     t, mins = today(), minutes_now()
-    # yopish (vaqti o'tgan yoki sanasi o'tgan savollar; /post_now ochganlarni faqat /close_now yopadi)
+    # close expired or past-date questions (questions opened via /post_now are closed only via /close_now)
     for qr in db.q("SELECT * FROM questions WHERE status='open' AND forced=0"):
         if qr["qdate"] < t or (qr["qdate"] == t and mins >= hm(cfg.close_time)):
             await close_question(qr)
-    # ochish
+    # open today's question
     qt = db.one("SELECT * FROM questions WHERE qdate=? AND status='queued'", (t,))
     if qt and hm(cfg.open_time) <= mins < hm(cfg.close_time):
         await open_question(qt)
     elif qt and mins >= hm(cfg.close_time):
         db.run("UPDATE questions SET status='skipped' WHERE id=?", (qt["id"],))
     db.run("UPDATE questions SET status='skipped' WHERE status='queued' AND qdate<?", (t,))
-    # shaxsiy taymer tugaganlar
+    # timed-out personal attempts
     for a in db.q("""SELECT a.* FROM attempts a JOIN questions qq ON qq.id=a.question_id
                      WHERE a.finished_at IS NULL AND a.started_at + qq.time_limit + 2 < ?""", (time.time(),)):
         qr = db.one("SELECT * FROM questions WHERE id=?", (a["question_id"],))
@@ -717,7 +717,7 @@ async def tick():
                 await deliver_result(a["user_id"], qr, res, timed_out=True)
             except Exception:
                 pass
-    # 12:00 eslatma
+    # 12:00 reminder
     if mins >= 12 * 60 and db.get_kv("reminder") != t:
         db.set_kv("reminder", t)
         tomorrow = (now().date() + timedelta(days=1)).isoformat()
@@ -725,23 +725,23 @@ async def tick():
         reserve = db.one("SELECT COUNT(*) c FROM questions WHERE status='queued'")["c"]
         miss = [d for d in (t, tomorrow) if d not in have]
         if miss:
-            await notify_admins(f"⚠️ Savol qo'shilmagan: {', '.join(miss)}\n/add next bilan qo'shing. Zaxira: {reserve} kun.")
+            await notify_admins(f"⚠️ Missing questions for: {', '.join(miss)}\nAdd them with /add next. Reserve: {reserve} days.")
         elif reserve < 7:
-            await notify_admins(f"ℹ️ Zaxirada {reserve} kunlik savol qoldi (kamida 7 bo'lsin).")
-    # dushanba: Hafta TOP-10 kanalga
+            await notify_admins(f"ℹ️ Only {reserve} queued question days left (keep at least 7).")
+    # Monday: post Weekly TOP-10 to channel
     if now().weekday() == 0 and mins >= 9 * 60 and db.get_kv("weekly") != t:
         db.set_kv("weekly", t)
         rows = ranking(*week_bounds(now().date() - timedelta(days=7)), limit=10)
         if rows:
             try:
-                await bot.send_message(cfg.channel, "📅 <b>Hafta TOP-10</b>\n\n" + top_lines(rows))
+                await bot.send_message(cfg.channel, "📅 <b>Weekly TOP-10</b>\n\n" + top_lines(rows))
             except Exception:
-                log.exception("Kanalga post yuborilmadi")
-    # zaxira nusxa: o'zgarish bo'lsa har soatda (Render bepul rejada disk yo'q)
+                log.exception("Failed to post to channel")
+    # backup: hourly if changed (Render free tier has no persistent disk)
     await auto_backup()
 
 
-# ------------------------------------------------- zaxira / tiklash / keep-alive
+# ------------------------------------------------- backup / restore / keep-alive
 _last_backup = {"ts": 0.0, "sig": None}
 
 
@@ -762,17 +762,17 @@ async def auto_backup(force=False):
         return
     _last_backup["ts"], _last_backup["sig"] = time.time(), sig
     if sig[0] == 0 and sig[1] == 0:
-        return  # bo'sh bazani zaxira qilib, yaxshisini bosib ketmaslik uchun
+        return  # avoid overwriting a good backup with an empty database
     path = os.path.join(tempfile.gettempdir(), "league_backup.db")
     db.backup(path)
     for a in cfg.admins:
         try:
             m = await bot.send_document(a, FSInputFile(path, filename="league.db"),
-                                        caption=f"💾 league.db zaxira ({now():%Y-%m-%d %H:%M})",
+                                        caption=f"💾 league.db backup ({now():%Y-%m-%d %H:%M})",
                                         disable_notification=True)
             await bot.pin_chat_message(a, m.message_id, disable_notification=True)
         except Exception:
-            log.exception("zaxira yuborilmadi")
+            log.exception("Failed to send backup")
     os.remove(path)
 
 
@@ -786,7 +786,7 @@ def _restore_from(path):
 
 
 async def auto_restore():
-    """Baza bo'sh bo'lsa, adminning pinlangan zaxira faylidan tiklaydi."""
+    """Restores from the admin's pinned backup file if the database is empty."""
     if db.one("SELECT COUNT(*) c FROM users")["c"] or db.one("SELECT COUNT(*) c FROM questions")["c"]:
         return
     for a in cfg.admins:
@@ -798,11 +798,11 @@ async def auto_restore():
                 await bot.download(pm.document, destination=path)
                 _restore_from(path)
                 os.remove(path)
-                log.info("Baza pinlangan zaxiradan tiklandi")
-                await notify_admins("♻️ Baza oxirgi zaxiradan avtomatik tiklandi.")
+                log.info("Database restored from pinned backup")
+                await notify_admins("♻️ Database automatically restored from the latest backup.")
                 return
         except Exception:
-            log.exception("auto_restore xatosi")
+            log.exception("auto_restore error")
 
 
 @admin.message(F.document & F.caption.regexp(r"^/restore\b"))
@@ -812,12 +812,12 @@ async def cmd_restore(m: Message):
     try:
         _restore_from(path)
     except Exception as e:
-        await m.answer(f"❌ Tiklanmadi: {esc(str(e))}")
+        await m.answer(f"❌ Restore failed: {esc(str(e))}")
         return
     finally:
         if os.path.exists(path):
             os.remove(path)
-    await m.answer("✅ Baza tiklandi.")
+    await m.answer("✅ Database restored.")
 
 
 @admin.message(Command("backup"))
@@ -826,7 +826,7 @@ async def cmd_backup(m: Message):
 
 
 async def start_keepalive():
-    """Render Web Service port kutadi; UptimeRobot shu manzilni ping qilib turadi."""
+    """Render Web Service listens on a port; UptimeRobot pings this endpoint."""
     from aiohttp import web
     app = web.Application()
 
@@ -845,14 +845,14 @@ async def scheduler():
         try:
             await tick()
         except Exception:
-            log.exception("scheduler xatosi")
+            log.exception("Scheduler error")
         await asyncio.sleep(10)
 
 
 async def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if not cfg.token or not cfg.admins:
-        raise SystemExit(".env faylida BOT_TOKEN va ADMIN_IDS to'ldirilishi kerak")
+        raise SystemExit("BOT_TOKEN and ADMIN_IDS must be set in .env")
     db.init()
     await auto_restore()
     await start_keepalive()
@@ -860,10 +860,10 @@ async def main():
     dp.include_router(admin)
     dp.include_router(user)
     await bot.set_my_commands([
-        BotCommand(command="today", description="Bugungi savol"), BotCommand(command="me", description="Mening natijam"),
-        BotCommand(command="top", description="Oylik TOP-20"), BotCommand(command="week", description="Haftalik TOP-10"),
-        BotCommand(command="invite", description="Taklif havolasi"), BotCommand(command="rules", description="Qoidalar"),
-        BotCommand(command="name", description="Ismni o'zgartirish")])
+        BotCommand(command="today", description="Today's question"), BotCommand(command="me", description="My stats"),
+        BotCommand(command="top", description="Monthly TOP-20"), BotCommand(command="week", description="Weekly TOP-10"),
+        BotCommand(command="invite", description="Invite link"), BotCommand(command="rules", description="Rules"),
+        BotCommand(command="name", description="Change name")])
     bg(scheduler())
     await dp.start_polling(bot)
 
