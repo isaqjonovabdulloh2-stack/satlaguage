@@ -1,4 +1,3 @@
-[Uploading README.md…]()
 # SAT 800 League bot
 
 1. @BotFather → /newbot → token. @userinfobot → ADMIN ID.
