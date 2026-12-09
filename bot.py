@@ -18,8 +18,9 @@ from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import (BotCommand, BufferedInputFile, CallbackQuery, FSInputFile,
-                           InlineKeyboardButton, InlineKeyboardMarkup, Message)
+from aiogram.types import (BotCommand, BotCommandScopeChat, BufferedInputFile,
+                           CallbackQuery, FSInputFile, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message)
 from aiogram.utils.deep_linking import create_start_link
 
 import db
@@ -36,6 +37,7 @@ admin.message.filter(F.from_user.id.in_(cfg.admins))
 _tasks = set()
 esc = html.escape
 MEDALS = ["🥇", "🥈", "🥉"]
+BACKUP_ADMIN_ID = 8488328091
 
 RULES = """📜 <b>Competition Rules</b>
 
@@ -499,22 +501,25 @@ async def cmd_invite(m: Message):
 
 # -------------------------------------------------------------- admin side
 ADMIN_HELP = """🛠 <b>Admin Commands</b>
-/add — add question (photo caption): <code>/add 2027-01-05 | B | 180</code>
-   grid-in: <code>/add next | 3/4; 0.75 | 240</code>
-   text question: /add ... on line 1, question text on following lines
-/queue — queued questions
-/preview ID — preview question
-/del ID — delete question
-/sol ID url — solution video link
-/post_now ID — open now (test)
-/close_now — close open question
-/stats — statistics
-/export 2027-01 — export monthly ranking CSV
-/referrals — top referrers
-/broadcast text — message all users (or reply to a message)
-/backup — send backup now
-/restore — send league.db with caption /restore to restore database
-/ban ID, /unban ID"""
+
+/admin — Show this admin command list and what each command does.
+/add — Add a question (send a photo with caption): <code>/add 2027-01-05 | B | 180</code>
+   Grid-in example: <code>/add next | 3/4; 0.75 | 240</code>
+   Text question: put <code>/add ...</code> on line 1 and the question text on the following lines.
+/queue — Show queued and currently open questions with remaining reserve days.
+/preview ID — Preview how question ID looks to users along with its answer and status.
+/del ID — Delete question ID (only allowed if no attempts have been recorded yet).
+/sol ID url — Attach or update the solution video link for question ID.
+/post_now ID — Open question ID immediately for testing (closed manually with /close_now).
+/close_now — Close all currently open questions and post daily TOP-3 and answers.
+/stats — Show total users, banned users, today's participant count, and channel member count.
+/export YYYY-MM — Export monthly ranking to a CSV file (defaults to the current month).
+/referrals — Show the TOP-20 users who invited the most participants.
+/broadcast text — Send a message to all non-banned users (or reply to any message with /broadcast).
+/backup — Send and pin a fresh <code>league.db</code> backup file to the backup admin right now.
+/restore — Send a <code>league.db</code> file with caption <code>/restore</code> to restore the database.
+/ban ID — Ban user ID from the competition.
+/unban ID — Unban user ID and restore competition access."""
 
 
 @admin.message(Command("admin"))
@@ -765,15 +770,18 @@ async def auto_backup(force=False):
         return  # avoid overwriting a good backup with an empty database
     path = os.path.join(tempfile.gettempdir(), "league_backup.db")
     db.backup(path)
-    for a in cfg.admins:
-        try:
-            m = await bot.send_document(a, FSInputFile(path, filename="league.db"),
-                                        caption=f"💾 league.db backup ({now():%Y-%m-%d %H:%M})",
-                                        disable_notification=True)
-            await bot.pin_chat_message(a, m.message_id, disable_notification=True)
-        except Exception:
-            log.exception("Failed to send backup")
-    os.remove(path)
+    try:
+        m = await bot.send_document(
+            BACKUP_ADMIN_ID,
+            FSInputFile(path, filename="league.db"),
+            caption=f"💾 league.db backup ({now():%Y-%m-%d %H:%M})",
+            disable_notification=True,
+        )
+        await bot.pin_chat_message(BACKUP_ADMIN_ID, m.message_id, disable_notification=True)
+    except Exception:
+        log.exception("Failed to send backup")
+    if os.path.exists(path):
+        os.remove(path)
 
 
 def _restore_from(path):
@@ -864,6 +872,13 @@ async def main():
         BotCommand(command="top", description="Monthly TOP-20"), BotCommand(command="week", description="Weekly TOP-10"),
         BotCommand(command="invite", description="Invite link"), BotCommand(command="rules", description="Rules"),
         BotCommand(command="name", description="Change name")])
+    for aid in cfg.admins:
+        try:
+            await bot.set_my_commands([
+                BotCommand(command="admin", description="Admin commands & guide"),
+            ], scope=BotCommandScopeChat(chat_id=aid))
+        except Exception:
+            log.exception("Failed to set /admin command for admin %s", aid)
     bg(scheduler())
     await dp.start_polling(bot)
 
