@@ -20,7 +20,8 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (BotCommand, BotCommandScopeChat, BufferedInputFile,
                            CallbackQuery, FSInputFile, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message)
+                           InlineKeyboardMarkup, KeyboardButton, MenuButtonWebApp,
+                           Message, ReplyKeyboardMarkup, WebAppInfo)
 from aiogram.utils.deep_linking import create_start_link
 
 import db
@@ -38,6 +39,31 @@ _tasks = set()
 esc = html.escape
 MEDALS = ["🥇", "🥈", "🥉"]
 BACKUP_ADMIN_ID = 8488328091
+
+# ---- bottom menu (reply keyboard) ----
+BTN_TODAY = "📝 Today's question"
+BTN_ME = "👤 My stats"
+BTN_TOP = "🏆 Monthly TOP-20"
+BTN_WEEK = "📅 Weekly TOP-10"
+BTN_INVITE = "🔗 Invite"
+BTN_RULES = "📜 Rules"
+BTN_NAME = "✏️ Change name"
+BTN_APP = "📱 Mini App"
+MENU_TEXTS = {BTN_TODAY, BTN_ME, BTN_TOP, BTN_WEEK, BTN_INVITE, BTN_RULES, BTN_NAME, BTN_APP}
+
+
+def main_menu():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=BTN_TODAY)],
+            [KeyboardButton(text=BTN_ME), KeyboardButton(text=BTN_TOP)],
+            [KeyboardButton(text=BTN_WEEK), KeyboardButton(text=BTN_INVITE)],
+            [KeyboardButton(text=BTN_RULES), KeyboardButton(text=BTN_NAME)],
+            [KeyboardButton(text=BTN_APP, web_app=WebAppInfo(url=cfg.mini_app_url))],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
 
 RULES = """📜 <b>Competition Rules</b>
 
@@ -309,7 +335,7 @@ async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
     await state.clear()
     u = db.one("SELECT * FROM users WHERE tg_id=?", (m.from_user.id,))
     if u:
-        return await m.answer("Welcome back! 👋\n\n" + welcome())
+        return await m.answer("Welcome back! 👋\n\n" + welcome(), reply_markup=main_menu())
     ref = None
     if command.args and command.args.startswith("ref_") and command.args[4:].isdigit():
         ref = int(command.args[4:])
@@ -319,6 +345,7 @@ async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
 
 
 @user.message(Command("name"))
+@user.message(F.text == BTN_NAME)
 async def cmd_name(m: Message, state: FSMContext):
     if not db.one("SELECT 1 FROM users WHERE tg_id=?", (m.from_user.id,)):
         return await m.answer("Please press /start first.")
@@ -327,12 +354,13 @@ async def cmd_name(m: Message, state: FSMContext):
 
 
 @user.message(Command("rules"))
+@user.message(F.text == BTN_RULES)
 async def cmd_rules(m: Message):
     await m.answer(RULES.format(channel=cfg.channel))
 
 
 def valid_name(t):
-    return t and 3 <= len(t.strip()) <= 60 and not t.startswith("/")
+    return t and 3 <= len(t.strip()) <= 60 and not t.startswith("/") and t not in MENU_TEXTS
 
 
 @user.message(Reg.name, F.text)
@@ -345,7 +373,7 @@ async def reg_name(m: Message, state: FSMContext):
     db.run("INSERT OR IGNORE INTO users(tg_id, full_name, username, referrer_id, created_at) VALUES(?,?,?,?,?)",
            (m.from_user.id, m.text.strip(), m.from_user.username, ref, time.time()))
     await state.clear()
-    await m.answer("✅ You are registered!\n\n" + welcome())
+    await m.answer("✅ You are registered!\n\n" + welcome(), reply_markup=main_menu())
 
 
 @user.message(Rename.name, F.text)
@@ -369,6 +397,7 @@ async def need_user(m: Message):
 
 
 @user.message(Command("today"))
+@user.message(F.text == BTN_TODAY)
 async def cmd_today(m: Message):
     if not await need_user(m):
         return
@@ -431,7 +460,7 @@ async def cb_ans(c: CallbackQuery):
     await process_answer(uid, att, qr, letter)
 
 
-@user.message(F.text & ~F.text.startswith("/"))
+@user.message(F.text & ~F.text.startswith("/") & ~F.text.in_(MENU_TEXTS))
 async def grid_answer(m: Message, state: FSMContext):
     if await state.get_state():
         return
@@ -448,6 +477,7 @@ async def grid_answer(m: Message, state: FSMContext):
 
 
 @user.message(Command("me"))
+@user.message(F.text == BTN_ME)
 async def cmd_me(m: Message):
     if not await need_user(m):
         return
@@ -469,6 +499,7 @@ async def cmd_me(m: Message):
 
 
 @user.message(Command("top"))
+@user.message(F.text == BTN_TOP)
 async def cmd_top(m: Message):
     if not await need_user(m):
         return
@@ -483,6 +514,7 @@ async def cmd_top(m: Message):
 
 
 @user.message(Command("week"))
+@user.message(F.text == BTN_WEEK)
 async def cmd_week(m: Message):
     if not await need_user(m):
         return
@@ -491,6 +523,7 @@ async def cmd_week(m: Message):
 
 
 @user.message(Command("invite"))
+@user.message(F.text == BTN_INVITE)
 async def cmd_invite(m: Message):
     if not await need_user(m):
         return
@@ -879,6 +912,11 @@ async def main():
             ], scope=BotCommandScopeChat(chat_id=aid))
         except Exception:
             log.exception("Failed to set /admin command for admin %s", aid)
+    try:
+        await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
+            text="Mini App", web_app=WebAppInfo(url=cfg.mini_app_url)))
+    except Exception:
+        log.exception("Failed to set menu button")
     bg(scheduler())
     await dp.start_polling(bot)
 
