@@ -536,7 +536,7 @@ async def cmd_invite(m: Message):
 ADMIN_HELP = """🛠 <b>Admin Commands</b>
 
 /admin — Show this admin command list and what each command does.
-/add — Add a question (send a photo with caption): <code>/add 2027-01-05 | B | 180</code>
+/add — Add a question interactively step-by-step (or via format: <code>/add 2027-01-05 | B | 180</code>)
    Grid-in example: <code>/add next | 3/4; 0.75 | 240</code>
    Text question: put <code>/add ...</code> on line 1 and the question text on the following lines.
 /queue — Show queued and currently open questions with remaining reserve days.
@@ -553,6 +553,13 @@ ADMIN_HELP = """🛠 <b>Admin Commands</b>
 /restore — Send a <code>league.db</code> file with caption <code>/restore</code> to restore the database.
 /ban ID — Ban user ID from the competition.
 /unban ID — Unban user ID and restore competition access."""
+
+
+class AddQuestionStates(StatesGroup):
+    waiting_for_problem = State()
+    waiting_for_date = State()
+    waiting_for_answer = State()
+    waiting_for_time = State()
 
 
 @admin.message(Command("admin"))
@@ -593,6 +600,80 @@ async def add_question(m: Message):
     cur = db.run("INSERT INTO questions(qdate, kind, file_id, body, answers, time_limit) VALUES(?,?,?,?,?,?)",
                  (d, kind, fid, body, parts[1], limit))
     await m.answer(f"✅ Question #{cur.lastrowid} added: {d} | {parts[1]} | {limit}s\n/preview {cur.lastrowid}")
+
+
+@admin.message(Command("add"))
+async def a_add_start(m: Message, command: CommandObject, state: FSMContext):
+    if command.args:
+        return await add_question(m)
+    await state.clear()
+    await state.set_state(AddQuestionStates.waiting_for_problem)
+    await m.answer("Please send the photo or the text of the problem:")
+
+
+@admin.message(AddQuestionStates.waiting_for_problem, F.photo | F.text)
+async def a_add_problem(m: Message, state: FSMContext):
+    if m.photo:
+        kind = "photo"
+        file_id = m.photo[-1].file_id
+        body = m.caption or ""
+    else:
+        kind = "text"
+        file_id = None
+        body = m.text
+    
+    await state.update_data(kind=kind, file_id=file_id, body=body)
+    await state.set_state(AddQuestionStates.waiting_for_date)
+    suggested_date = next_free_date()
+    await m.answer(f"When to publish? (Day and hour, e.g. <code>{suggested_date}</code> or type <code>next</code>):")
+
+
+@admin.message(AddQuestionStates.waiting_for_date, F.text)
+async def a_add_date(m: Message, state: FSMContext):
+    text = m.text.strip()
+    try:
+        if text.lower() == "next":
+            d = next_free_date()
+        else:
+            # Accepts formats like YYYY-MM-DD or YYYY-MM-DD HH:MM if desired, falling back to isoformat
+            parsed_date = date.fromisoformat(text.split()[0])
+            d = parsed_date.isoformat()
+    except ValueError:
+        return await m.answer("❌ Invalid date format. Please use YYYY-MM-DD or type 'next':")
+    
+    if db.one("SELECT 1 FROM questions WHERE qdate=?", (d,)):
+        return await m.answer(f"❌ A question for {d} already exists. Please choose another date or type 'next':")
+    
+    await state.update_data(qdate=d)
+    await state.set_state(AddQuestionStates.waiting_for_answer)
+    await m.answer("What is the correct answer? (e.g. <code>B</code> or <code>3/4; 0.75</code>):")
+
+
+@admin.message(AddQuestionStates.waiting_for_answer, F.text)
+async def a_add_answer(m: Message, state: FSMContext):
+    ans = m.text.strip()
+    if not ans:
+        return await m.answer("Please provide a valid answer:")
+    await state.update_data(answers=ans)
+    await state.set_state(AddQuestionStates.waiting_for_time)
+    await m.answer(f"How much time will be given to this question (in seconds)? (e.g. <code>{cfg.default_time}</code>):")
+
+
+@admin.message(AddQuestionStates.waiting_for_time, F.text)
+async def a_add_time(m: Message, state: FSMContext):
+    try:
+        limit = int(m.text.strip())
+        if limit <= 0:
+            raise ValueError
+    except ValueError:
+        return await m.answer("Please enter a valid positive integer for seconds (e.g. 180):")
+    
+    data = await state.get_data()
+    await state.clear()
+    
+    cur = db.run("INSERT INTO questions(qdate, kind, file_id, body, answers, time_limit) VALUES(?,?,?,?,?,?)",
+                 (data["qdate"], data["kind"], data["file_id"], data["body"], data["answers"], limit))
+    await m.answer(f"✅ Question #{cur.lastrowid} added successfully:\nDate: {data['qdate']}\nAnswer: {data['answers']}\nTime limit: {limit}s\n\n/preview {cur.lastrowid}")
 
 
 @admin.message(F.photo & F.caption.regexp(r"^/add\b"))
