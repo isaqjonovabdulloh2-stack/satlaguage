@@ -15,6 +15,7 @@ class Config:
     default_time: int = int(os.getenv("DEFAULT_TIME", "180"))
     tz: str = os.getenv("TZ", "Asia/Tashkent")
     db_path: str = os.getenv("DB_PATH", "league.db")
+    mini_app_url: str = os.getenv("MINI_APP_URL", "https://slope.uz").strip()
 
 
 cfg = Config()
