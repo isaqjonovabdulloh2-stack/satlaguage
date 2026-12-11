@@ -4,6 +4,7 @@ import html
 import io
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -18,10 +19,12 @@ from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import (BotCommand, BotCommandScopeChat, BufferedInputFile,
-                           CallbackQuery, FSInputFile, InlineKeyboardButton,
-                           InlineKeyboardMarkup, KeyboardButton, MenuButtonWebApp,
-                           Message, ReplyKeyboardMarkup, WebAppInfo)
+from aiogram.types import (
+    BotCommand, BotCommandScopeChat, BufferedInputFile,
+    CallbackQuery, FSInputFile, InlineKeyboardButton,
+    InlineKeyboardMarkup, KeyboardButton, MenuButtonWebApp,
+    Message, ReplyKeyboardMarkup, WebAppInfo
+)
 from aiogram.utils.deep_linking import create_start_link
 
 import db
@@ -40,7 +43,7 @@ esc = html.escape
 MEDALS = ["🥇", "🥈", "🥉"]
 BACKUP_ADMIN_ID = 8488328091
 
-# ---- bottom menu (reply keyboard) ----
+# ---- bottom menu for users ----
 BTN_TODAY = "📝 Today's question"
 BTN_ME = "👤 My stats"
 BTN_TOP = "🏆 Monthly TOP-20"
@@ -51,19 +54,52 @@ BTN_NAME = "✏️ Change name"
 BTN_APP = "📱 Mini App"
 MENU_TEXTS = {BTN_TODAY, BTN_ME, BTN_TOP, BTN_WEEK, BTN_INVITE, BTN_RULES, BTN_NAME, BTN_APP}
 
+# ---- bottom menu for admins ----
+BTN_ADMIN_ADD = "➕ Savol qo'shish"
+BTN_ADMIN_QUEUE = "📋 Savollar navbati"
+BTN_ADMIN_STATS = "📊 Statistika"
+BTN_ADMIN_BROADCAST = "📣 Xabar yuborish"
+BTN_ADMIN_BACKUP = "💾 Zaxira nusxa (Backup)"
+BTN_ADMIN_TO_USER = "👤 Foydalanuvchi rejimi"
+BTN_ADMIN_HELP = "🛠 Yordam / Buyruqlar"
+BTN_USER_TO_ADMIN = "⚙️ Admin panel"
 
-def main_menu():
+ADMIN_MENU_TEXTS = {
+    BTN_ADMIN_ADD, BTN_ADMIN_QUEUE, BTN_ADMIN_STATS,
+    BTN_ADMIN_BROADCAST, BTN_ADMIN_BACKUP, BTN_ADMIN_TO_USER,
+    BTN_ADMIN_HELP, BTN_USER_TO_ADMIN, "❌ Bekor qilish"
+}
+
+
+def main_menu(is_admin=False):
+    kb = [
+        [KeyboardButton(text=BTN_TODAY)],
+        [KeyboardButton(text=BTN_ME), KeyboardButton(text=BTN_TOP)],
+        [KeyboardButton(text=BTN_WEEK), KeyboardButton(text=BTN_INVITE)],
+        [KeyboardButton(text=BTN_RULES), KeyboardButton(text=BTN_NAME)],
+        [KeyboardButton(text=BTN_APP, web_app=WebAppInfo(url=cfg.mini_app_url))],
+    ]
+    if is_admin:
+        kb.append([KeyboardButton(text=BTN_USER_TO_ADMIN)])
+    return ReplyKeyboardMarkup(
+        keyboard=kb,
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def admin_menu():
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text=BTN_TODAY)],
-            [KeyboardButton(text=BTN_ME), KeyboardButton(text=BTN_TOP)],
-            [KeyboardButton(text=BTN_WEEK), KeyboardButton(text=BTN_INVITE)],
-            [KeyboardButton(text=BTN_RULES), KeyboardButton(text=BTN_NAME)],
-            [KeyboardButton(text=BTN_APP, web_app=WebAppInfo(url=cfg.mini_app_url))],
+            [KeyboardButton(text=BTN_ADMIN_ADD)],
+            [KeyboardButton(text=BTN_ADMIN_QUEUE), KeyboardButton(text=BTN_ADMIN_STATS)],
+            [KeyboardButton(text=BTN_ADMIN_BROADCAST), KeyboardButton(text=BTN_ADMIN_BACKUP)],
+            [KeyboardButton(text=BTN_ADMIN_TO_USER), KeyboardButton(text=BTN_ADMIN_HELP)],
         ],
         resize_keyboard=True,
         is_persistent=True,
     )
+
 
 RULES = """📜 <b>Competition Rules</b>
 
@@ -110,7 +146,11 @@ def fmt_time(sec):
 
 def fmt_dur(sec):
     m, s = divmod(int(sec), 60)
-    return f"{m} min" + (f" {s} sec" if s else "") if m else f"{s} sec"
+    if m and s:
+        return f"{m} min {s} sec"
+    if m:
+        return f"{m} min"
+    return f"{s} sec"
 
 
 def channel_link():
@@ -137,7 +177,6 @@ def week_bounds(d=None):
 
 
 async def broadcast(user_ids, send):
-    """~20 messages per second (within Telegram rate limits)."""
     ok = 0
     for uid in user_ids:
         for _ in range(3):
@@ -335,7 +374,7 @@ async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
     await state.clear()
     u = db.one("SELECT * FROM users WHERE tg_id=?", (m.from_user.id,))
     if u:
-        return await m.answer("Welcome back! 👋\n\n" + welcome(), reply_markup=main_menu())
+        return await m.answer("Welcome back! 👋\n\n" + welcome(), reply_markup=main_menu(is_admin=False))
     ref = None
     if command.args and command.args.startswith("ref_") and command.args[4:].isdigit():
         ref = int(command.args[4:])
@@ -360,7 +399,7 @@ async def cmd_rules(m: Message):
 
 
 def valid_name(t):
-    return t and 3 <= len(t.strip()) <= 60 and not t.startswith("/") and t not in MENU_TEXTS
+    return t and 3 <= len(t.strip()) <= 60 and not t.startswith("/") and t not in (MENU_TEXTS | ADMIN_MENU_TEXTS)
 
 
 @user.message(Reg.name, F.text)
@@ -373,7 +412,7 @@ async def reg_name(m: Message, state: FSMContext):
     db.run("INSERT OR IGNORE INTO users(tg_id, full_name, username, referrer_id, created_at) VALUES(?,?,?,?,?)",
            (m.from_user.id, m.text.strip(), m.from_user.username, ref, time.time()))
     await state.clear()
-    await m.answer("✅ You are registered!\n\n" + welcome(), reply_markup=main_menu())
+    await m.answer("✅ You are registered!\n\n" + welcome(), reply_markup=main_menu(is_admin=False))
 
 
 @user.message(Rename.name, F.text)
@@ -460,7 +499,7 @@ async def cb_ans(c: CallbackQuery):
     await process_answer(uid, att, qr, letter)
 
 
-@user.message(F.text & ~F.text.startswith("/") & ~F.text.in_(MENU_TEXTS))
+@user.message(F.text & ~F.text.startswith("/") & ~F.text.in_(MENU_TEXTS | ADMIN_MENU_TEXTS))
 async def grid_answer(m: Message, state: FSMContext):
     if await state.get_state():
         return
@@ -533,26 +572,32 @@ async def cmd_invite(m: Message):
 
 
 # -------------------------------------------------------------- admin side
-ADMIN_HELP = """🛠 <b>Admin Commands</b>
+ADMIN_HELP = """🛠 <b>Admin buyruqlari va paneli</b>
 
-/admin — Show this admin command list and what each command does.
-/add — Add a question interactively step-by-step (or via format: <code>/add 2027-01-05 | B | 180</code>)
-   Grid-in example: <code>/add next | 3/4; 0.75 | 240</code>
-   Text question: put <code>/add ...</code> on line 1 and the question text on the following lines.
-/queue — Show queued and currently open questions with remaining reserve days.
-/preview ID — Preview how question ID looks to users along with its answer and status.
-/del ID — Delete question ID (only allowed if no attempts have been recorded yet).
-/sol ID url — Attach or update the solution video link for question ID.
-/post_now ID — Open question ID immediately for testing (closed manually with /close_now).
-/close_now — Close all currently open questions and post daily TOP-3 and answers.
-/stats — Show total users, banned users, today's participant count, and channel member count.
-/export YYYY-MM — Export monthly ranking to a CSV file (defaults to the current month).
-/referrals — Show the TOP-20 users who invited the most participants.
-/broadcast text — Send a message to all non-banned users (or reply to any message with /broadcast).
-/backup — Send and pin a fresh <code>league.db</code> backup file to the backup admin right now.
-/restore — Send a <code>league.db</code> file with caption <code>/restore</code> to restore the database.
-/ban ID — Ban user ID from the competition.
-/unban ID — Unban user ID and restore competition access."""
+Menyu orqali yoki quyidagi buyruqlar yordamida botni boshqarishingiz mumkin:
+
+➕ <b>Savol qo'shish:</b>
+• Tugma: <b>Savol qo'shish</b> (bosqichma-bosqich qulay rejim)
+• Buyruq: <code>/add 2027-01-05 | B | 180</code> (yoki <code>/add next | 3/4; 0.75 | 240</code>)
+
+📋 <b>Savollarni boshqarish:</b>
+• <code>/queue</code> — Savollar navbati va zaxira kunlari
+• <code>/preview ID</code> — Savol ko'rinishini tekshirish
+• <code>/del ID</code> — Savolni o'chirish (agar urinishlar bo'lmagan bo'lsa)
+• <code>/sol ID url</code> — Savolga video yechim havolasini biriktirish
+• <code>/post_now ID</code> — Savolni zudlik bilan ochish (test uchun)
+• <code>/close_now</code> — Hozir ochiq turgan savollarni yopish
+
+📊 <b>Statistika va foydalanuvchilar:</b>
+• <code>/stats</code> — Bot statistikasi va a'zolar soni
+• <code>/export [YYYY-MM]</code> — Oylik reytingni CSV formatda yuklab olish
+• <code>/referrals</code> — Eng ko'p a'zo taklif qilganlar
+• <code>/ban ID</code> / <code>/unban ID</code> — Bloklash yoki blokdan chiqarish
+
+📢 <b>Xabarnoma va zaxira nusxa:</b>
+• <code>/broadcast matn</code> — Barcha foydalanuvchilarga xabar tarqatish
+• <code>/backup</code> — Bazani zaxiralash
+• <code>/restore</code> — Bazani qayta tiklash (fayl orqali)"""
 
 
 class AddQuestionStates(StatesGroup):
@@ -560,11 +605,6 @@ class AddQuestionStates(StatesGroup):
     waiting_for_date = State()
     waiting_for_answer = State()
     waiting_for_time = State()
-
-
-@admin.message(Command("admin"))
-async def a_help(m: Message):
-    await m.answer(ADMIN_HELP)
 
 
 def next_free_date():
@@ -576,6 +616,270 @@ def next_free_date():
     return d.isoformat()
 
 
+def parse_date_input(text: str) -> str:
+    t = text.strip().lower()
+    if t in ("keyingi", "next"):
+        return next_free_date()
+    if t in ("bugun", "today"):
+        return today()
+    if t in ("ertaga", "tomorrow"):
+        return (now().date() + timedelta(days=1)).isoformat()
+    first_token = t.split()[0]
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(first_token, fmt).date().isoformat()
+        except ValueError:
+            pass
+    raise ValueError("Invalid date format")
+
+
+def parse_duration(text: str) -> int:
+    t = text.strip().lower()
+    if t.isdigit():
+        val = int(t)
+        return val * 60 if val <= 15 else val
+    
+    m_single = re.match(r"^(\d+(?:\.\d+)?)\s*([a-zA-Zа-яА-ЯёЁ]+)?$", t)
+    if m_single:
+        num = float(m_single.group(1))
+        unit = (m_single.group(2) or "").lower()
+        if any(unit.startswith(x) for x in ["soat", "h", "hour", "chas"]):
+            return int(num * 3600)
+        if any(unit.startswith(x) for x in ["daq", "min", "m"]):
+            return int(num * 60)
+        if any(unit.startswith(x) for x in ["sek", "son", "sec", "s"]):
+            return int(num)
+        if not unit:
+            return int(num * 60 if num <= 15 else num)
+    
+    total = 0
+    found = False
+    h = re.search(r"(\d+)\s*(?:soat|h|hour|chas)", t)
+    if h:
+        total += int(h.group(1)) * 3600
+        found = True
+    m = re.search(r"(\d+)\s*(?:daqiqa|daq|minut|min|m\b)", t)
+    if m:
+        total += int(m.group(1)) * 60
+        found = True
+    s = re.search(r"(\d+)\s*(?:sekund|sek|soniya|sec)", t)
+    if s:
+        total += int(s.group(1))
+        found = True
+    if found and total > 0:
+        return total
+    raise ValueError("Invalid format")
+
+
+# Admin start & panel commands
+@admin.message(Command("start"))
+async def a_start(m: Message, state: FSMContext):
+    await state.clear()
+    u = db.one("SELECT * FROM users WHERE tg_id=?", (m.from_user.id,))
+    if not u:
+        db.run("INSERT OR IGNORE INTO users(tg_id, full_name, username, created_at) VALUES(?,?,?,?)",
+               (m.from_user.id, m.from_user.full_name or "Admin", m.from_user.username, time.time()))
+    await m.answer(
+        "👋 <b>Assalomu alaykum, Admin!</b>\n\n"
+        "Admin boshqaruv paneliga xush kelibsiz. Quyidagi menyudan kerakli bo'limni tanlang:",
+        reply_markup=admin_menu()
+    )
+
+
+@admin.message(Command("admin"))
+@admin.message(F.text == BTN_USER_TO_ADMIN)
+async def a_panel(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("🛠 <b>Admin boshqaruv paneli:</b>", reply_markup=admin_menu())
+
+
+@admin.message(F.text == BTN_ADMIN_HELP)
+async def a_help(m: Message):
+    await m.answer(ADMIN_HELP, reply_markup=admin_menu())
+
+
+@admin.message(F.text == BTN_ADMIN_TO_USER)
+async def a_to_user_mode(m: Message):
+    await m.answer(
+        "👤 Siz foydalanuvchi rejimiga o'tdingiz.\nAdmin panelga qaytish uchun <b>⚙️ Admin panel</b> tugmasini bosing.",
+        reply_markup=main_menu(is_admin=True)
+    )
+
+
+@admin.message(F.text == "❌ Bekor qilish")
+@admin.message(Command("cancel"))
+async def a_cancel(m: Message, state: FSMContext):
+    if await state.get_state():
+        await state.clear()
+        return await m.answer("❌ Amaliyot bekor qilindi.", reply_markup=admin_menu())
+    await m.answer("Admin paneli:", reply_markup=admin_menu())
+
+
+# Interactive Question Addition Wizard
+async def a_start_add_wizard(m: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(AddQuestionStates.waiting_for_problem)
+    kb = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="❌ Bekor qilish")]],
+        resize_keyboard=True
+    )
+    await m.answer(
+        "📝 <b>Yangi savol qo'shish (1/4)</b>\n\n"
+        "Iltimos, muammoning (savolning) <b>suratini</b> yoki <b>matnini</b> yuboring:\n"
+        "<i>(Surat yuborayotganda matnni rasm izohiga (caption) yozishingiz ham mumkin)</i>",
+        reply_markup=kb
+    )
+
+
+@admin.message(F.text == BTN_ADMIN_ADD)
+async def a_btn_add(m: Message, state: FSMContext):
+    await a_start_add_wizard(m, state)
+
+
+@admin.message(Command("add"))
+async def a_cmd_add(m: Message, command: CommandObject, state: FSMContext):
+    if command.args:
+        return await add_question(m)
+    await a_start_add_wizard(m, state)
+
+
+@admin.message(AddQuestionStates.waiting_for_problem, F.photo | F.text)
+async def a_add_problem(m: Message, state: FSMContext):
+    if m.text in {"❌ Bekor qilish", "/cancel"}:
+        await state.clear()
+        return await m.answer("❌ Savol qo'shish bekor qilindi.", reply_markup=admin_menu())
+    
+    if m.photo:
+        kind = "photo"
+        file_id = m.photo[-1].file_id
+        body = (m.caption or "").strip()
+    else:
+        kind = "text"
+        file_id = None
+        body = m.text.strip()
+    
+    await state.update_data(kind=kind, file_id=file_id, body=body)
+    await state.set_state(AddQuestionStates.waiting_for_date)
+    suggested = next_free_date()
+    kb = ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="keyingi"), KeyboardButton(text="bugun")],
+            [KeyboardButton(text="❌ Bekor qilish")]
+        ],
+        resize_keyboard=True
+    )
+    await m.answer(
+        f"📅 <b>E'lon qilish vaqti (2/4)</b>\n\n"
+        f"Ushbu savol qachon e'lon qilinsin? (Kun va soat)\n\n"
+        f"Tavsiya etilgan: <code>{suggested}</code> yoki <code>keyingi</code>\n"
+        f"Masalan:\n• <code>{suggested} 20:00</code>\n• <code>{suggested}</code>\n• <code>bugun</code> yoki <code>ertaga</code>",
+        reply_markup=kb
+    )
+
+
+@admin.message(AddQuestionStates.waiting_for_date, F.text)
+async def a_add_date(m: Message, state: FSMContext):
+    if m.text in {"❌ Bekor qilish", "/cancel"}:
+        await state.clear()
+        return await m.answer("❌ Savol qo'shish bekor qilindi.", reply_markup=admin_menu())
+    
+    try:
+        d = parse_date_input(m.text)
+    except ValueError:
+        return await m.answer(
+            "❌ Sana formati noto'g'ri.\n"
+            "Iltimos, YYYY-MM-DD ko'rinishida (masalan: <code>2025-05-10</code>) yoki <code>keyingi</code> deb yozing:"
+        )
+    
+    if db.one("SELECT 1 FROM questions WHERE qdate=?", (d,)):
+        return await m.answer(
+            f"❌ <b>{d}</b> sanasi uchun savol allaqachon mavjud!\n"
+            f"Boshqa sana kiriting yoki <code>keyingi</code> deb yozing:"
+        )
+    
+    await state.update_data(qdate=d)
+    await state.set_state(AddQuestionStates.waiting_for_answer)
+    kb = ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="A"), KeyboardButton(text="B"), KeyboardButton(text="C"), KeyboardButton(text="D")],
+            [KeyboardButton(text="❌ Bekor qilish")]
+        ],
+        resize_keyboard=True
+    )
+    await m.answer(
+        "🔑 <b>To'g'ri javob (3/4)</b>\n\n"
+        "Ushbu savolning to'g'ri javobi nima?\n\n"
+        "• Test savoli bo'lsa: <b>A</b>, <b>B</b>, <b>C</b> yoki <b>D</b>\n"
+        "• Ochiq (grid-in) savol bo'lsa: masalan <code>3/4; 0.75</code> yoki <code>42</code>",
+        reply_markup=kb
+    )
+
+
+@admin.message(AddQuestionStates.waiting_for_answer, F.text)
+async def a_add_answer(m: Message, state: FSMContext):
+    if m.text in {"❌ Bekor qilish", "/cancel"}:
+        await state.clear()
+        return await m.answer("❌ Savol qo'shish bekor qilindi.", reply_markup=admin_menu())
+    
+    ans = m.text.strip()
+    if not ans:
+        return await m.answer("Iltimos, to'g'ri javobni kiriting:")
+    
+    await state.update_data(answers=ans)
+    await state.set_state(AddQuestionStates.waiting_for_time)
+    kb = ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="2 daqiqa"), KeyboardButton(text="3 daqiqa"), KeyboardButton(text="5 daqiqa")],
+            [KeyboardButton(text="10 daqiqa"), KeyboardButton(text="1 soat"), KeyboardButton(text="2 soat")],
+            [KeyboardButton(text="❌ Bekor qilish")]
+        ],
+        resize_keyboard=True
+    )
+    await m.answer(
+        "⏱ <b>Ajratiladigan vaqt (4/4)</b>\n\n"
+        "Bu savolga qancha vaqt beriladi? (Foydalanuvchilar savolni yechishi uchun necha minut yoki soat tursin?)\n\n"
+        "Quyidagi tugmalardan birini tanlang yoki o'zingiz yozing:\n"
+        "Masalan: <code>3 daqiqa</code>, <code>180 sekund</code>, <code>1 soat</code> yoki shunchaki <code>180</code>:",
+        reply_markup=kb
+    )
+
+
+@admin.message(AddQuestionStates.waiting_for_time, F.text)
+async def a_add_time(m: Message, state: FSMContext):
+    if m.text in {"❌ Bekor qilish", "/cancel"}:
+        await state.clear()
+        return await m.answer("❌ Savol qo'shish bekor qilindi.", reply_markup=admin_menu())
+    
+    try:
+        limit = parse_duration(m.text)
+        if limit <= 0:
+            raise ValueError
+    except ValueError:
+        return await m.answer(
+            "❌ Vaqt noto'g'ri kiritildi.\n"
+            "Iltimos, masalan: <code>3 daqiqa</code>, <code>180 sekund</code> yoki <code>1 soat</code> ko'rinishida kiriting:"
+        )
+    
+    data = await state.get_data()
+    await state.clear()
+    
+    cur = db.run(
+        "INSERT INTO questions(qdate, kind, file_id, body, answers, time_limit) VALUES(?,?,?,?,?,?)",
+        (data["qdate"], data["kind"], data["file_id"], data["body"], data["answers"], limit)
+    )
+    qid = cur.lastrowid
+    dur_text = fmt_dur(limit)
+    await m.answer(
+        f"✅ <b>Savol muvaffaqiyatli saqlandi! (#{qid})</b>\n\n"
+        f"📅 E'lon sanasi: <b>{data['qdate']}</b>\n"
+        f"🔑 To'g'ri javob: <b>{esc(data['answers'])}</b>\n"
+        f"⏱ Ajratilgan vaqt: <b>{dur_text}</b> ({limit} soniya)\n\n"
+        f"Savolni ko'rish: /preview {qid}",
+        reply_markup=admin_menu()
+    )
+
+
+# One-line fast add helper (/add 2027-01-05 | B | 180)
 async def add_question(m: Message):
     raw = m.caption or m.text
     first, _, rest = raw.partition("\n")
@@ -585,7 +889,7 @@ async def add_question(m: Message):
     if len(parts) < 2 or not parts[1]:
         return await m.answer(usage)
     try:
-        d = next_free_date() if parts[0].lower() == "next" else date.fromisoformat(parts[0]).isoformat()
+        d = next_free_date() if parts[0].lower() in ("next", "keyingi") else parse_date_input(parts[0])
         limit = int(parts[2]) if len(parts) > 2 and parts[2] else cfg.default_time
     except ValueError:
         return await m.answer(usage)
@@ -596,84 +900,11 @@ async def add_question(m: Message):
     elif rest.strip():
         kind, fid, body = "text", None, rest.strip()
     else:
-        return await m.answer("Send a question photo (with /add ... caption) or write the question text on the following lines.")
+        return await m.answer("Send a question photo (with /add ... caption) or write the question text on following lines.")
     cur = db.run("INSERT INTO questions(qdate, kind, file_id, body, answers, time_limit) VALUES(?,?,?,?,?,?)",
                  (d, kind, fid, body, parts[1], limit))
-    await m.answer(f"✅ Question #{cur.lastrowid} added: {d} | {parts[1]} | {limit}s\n/preview {cur.lastrowid}")
-
-
-@admin.message(Command("add"))
-async def a_add_start(m: Message, command: CommandObject, state: FSMContext):
-    if command.args:
-        return await add_question(m)
-    await state.clear()
-    await state.set_state(AddQuestionStates.waiting_for_problem)
-    await m.answer("Please send the photo or the text of the problem:")
-
-
-@admin.message(AddQuestionStates.waiting_for_problem, F.photo | F.text)
-async def a_add_problem(m: Message, state: FSMContext):
-    if m.photo:
-        kind = "photo"
-        file_id = m.photo[-1].file_id
-        body = m.caption or ""
-    else:
-        kind = "text"
-        file_id = None
-        body = m.text
-    
-    await state.update_data(kind=kind, file_id=file_id, body=body)
-    await state.set_state(AddQuestionStates.waiting_for_date)
-    suggested_date = next_free_date()
-    await m.answer(f"When to publish? (Day and hour, e.g. <code>{suggested_date}</code> or type <code>next</code>):")
-
-
-@admin.message(AddQuestionStates.waiting_for_date, F.text)
-async def a_add_date(m: Message, state: FSMContext):
-    text = m.text.strip()
-    try:
-        if text.lower() == "next":
-            d = next_free_date()
-        else:
-            # Accepts formats like YYYY-MM-DD or YYYY-MM-DD HH:MM if desired, falling back to isoformat
-            parsed_date = date.fromisoformat(text.split()[0])
-            d = parsed_date.isoformat()
-    except ValueError:
-        return await m.answer("❌ Invalid date format. Please use YYYY-MM-DD or type 'next':")
-    
-    if db.one("SELECT 1 FROM questions WHERE qdate=?", (d,)):
-        return await m.answer(f"❌ A question for {d} already exists. Please choose another date or type 'next':")
-    
-    await state.update_data(qdate=d)
-    await state.set_state(AddQuestionStates.waiting_for_answer)
-    await m.answer("What is the correct answer? (e.g. <code>B</code> or <code>3/4; 0.75</code>):")
-
-
-@admin.message(AddQuestionStates.waiting_for_answer, F.text)
-async def a_add_answer(m: Message, state: FSMContext):
-    ans = m.text.strip()
-    if not ans:
-        return await m.answer("Please provide a valid answer:")
-    await state.update_data(answers=ans)
-    await state.set_state(AddQuestionStates.waiting_for_time)
-    await m.answer(f"How much time will be given to this question (in seconds)? (e.g. <code>{cfg.default_time}</code>):")
-
-
-@admin.message(AddQuestionStates.waiting_for_time, F.text)
-async def a_add_time(m: Message, state: FSMContext):
-    try:
-        limit = int(m.text.strip())
-        if limit <= 0:
-            raise ValueError
-    except ValueError:
-        return await m.answer("Please enter a valid positive integer for seconds (e.g. 180):")
-    
-    data = await state.get_data()
-    await state.clear()
-    
-    cur = db.run("INSERT INTO questions(qdate, kind, file_id, body, answers, time_limit) VALUES(?,?,?,?,?,?)",
-                 (data["qdate"], data["kind"], data["file_id"], data["body"], data["answers"], limit))
-    await m.answer(f"✅ Question #{cur.lastrowid} added successfully:\nDate: {data['qdate']}\nAnswer: {data['answers']}\nTime limit: {limit}s\n\n/preview {cur.lastrowid}")
+    await m.answer(f"✅ Question #{cur.lastrowid} added: {d} | {parts[1]} | {limit}s\n/preview {cur.lastrowid}",
+                   reply_markup=admin_menu())
 
 
 @admin.message(F.photo & F.caption.regexp(r"^/add\b"))
@@ -691,20 +922,25 @@ def arg_id(cmd: CommandObject):
 
 
 @admin.message(Command("queue"))
+@admin.message(F.text == BTN_ADMIN_QUEUE)
 async def a_queue(m: Message):
     rows = db.q("SELECT * FROM questions WHERE status IN ('queued','open') ORDER BY qdate LIMIT 45")
     if not rows:
-        return await m.answer("Queue is empty. Add a question: /add")
+        return await m.answer("📋 Navbat bo'sh. Yangi savol qo'shish uchun tugmani bosing.", reply_markup=admin_menu())
     lines = [f"#{r['id']} · {r['qdate']} · {r['answers']} · {r['time_limit']}s · {r['status']}"
              f"{' · 📹' if r['solution_url'] else ''}" for r in rows]
-    await m.answer("📋 <b>Queue</b>\n" + "\n".join(lines) + f"\n\nReserve: {sum(r['status']=='queued' for r in rows)} days")
+    await m.answer("📋 <b>Queue</b>\n" + "\n".join(lines) + f"\n\nReserve: {sum(r['status']=='queued' for r in rows)} days",
+                   reply_markup=admin_menu())
 
 
 @admin.message(Command("preview"))
 async def a_preview(m: Message, command: CommandObject):
-    qr = db.one("SELECT * FROM questions WHERE id=?", (arg_id(command),))
-    if not qr:
+    qid = arg_id(command)
+    if not qid:
         return await m.answer("Format: /preview ID")
+    qr = db.one("SELECT * FROM questions WHERE id=?", (qid,))
+    if not qr:
+        return await m.answer(f"Question #{qid} not found.")
     await send_question(m.chat.id, qr)
     await m.answer(f"Answer: <b>{esc(qr['answers'])}</b> · {qr['qdate']} · {qr['status']}")
 
@@ -717,7 +953,7 @@ async def a_del(m: Message, command: CommandObject):
     if db.one("SELECT 1 FROM attempts WHERE question_id=?", (qid,)):
         return await m.answer("❌ Cannot delete: this question already has attempts.")
     db.run("DELETE FROM questions WHERE id=?", (qid,))
-    await m.answer("🗑 Deleted.")
+    await m.answer("🗑 Deleted.", reply_markup=admin_menu())
 
 
 @admin.message(Command("sol"))
@@ -731,9 +967,12 @@ async def a_sol(m: Message, command: CommandObject):
 
 @admin.message(Command("post_now"))
 async def a_post_now(m: Message, command: CommandObject):
-    qr = db.one("SELECT * FROM questions WHERE id=?", (arg_id(command),))
-    if not qr:
+    qid = arg_id(command)
+    if not qid:
         return await m.answer("Format: /post_now ID")
+    qr = db.one("SELECT * FROM questions WHERE id=?", (qid,))
+    if not qr:
+        return await m.answer("Question not found.")
     if qr["status"] == "open":
         return await m.answer("This question is already open.")
     db.run("UPDATE questions SET forced=1 WHERE id=?", (qr["id"],))
@@ -746,10 +985,11 @@ async def a_close_now(m: Message):
     rows = db.q("SELECT * FROM questions WHERE status='open'")
     for r in rows:
         await close_question(r)
-    await m.answer(f"🔒 Closed: {len(rows)} question(s).")
+    await m.answer(f"🔒 Closed: {len(rows)} question(s).", reply_markup=admin_menu())
 
 
 @admin.message(Command("stats"))
+@admin.message(F.text == BTN_ADMIN_STATS)
 async def a_stats(m: Message):
     users = db.one("SELECT COUNT(*) c FROM users")["c"]
     banned = db.one("SELECT COUNT(*) c FROM users WHERE banned=1")["c"]
@@ -759,8 +999,9 @@ async def a_stats(m: Message):
         subs = await bot.get_chat_member_count(cfg.channel)
     except Exception:
         subs = "?"
-    await m.answer(f"📊 <b>Statistics</b>\nUsers: {users} (banned: {banned})\n"
-                   f"Today's participants: {part}\nChannel members: {subs}")
+    await m.answer(f"📊 <b>Statistika</b>\n\nFoydalanuvchilar: {users} (bloklangan: {banned})\n"
+                   f"Bugungi ishtirokchilar: {part}\nKanal a'zolari: {subs}",
+                   reply_markup=admin_menu())
 
 
 @admin.message(Command("export"))
@@ -784,6 +1025,17 @@ async def a_referrals(m: Message):
         "\n".join(f"{i}. {esc(r['full_name'])} — {r['c']}" for i, r in enumerate(rows, 1)) or "None yet"))
 
 
+@admin.message(F.text == BTN_ADMIN_BROADCAST)
+async def a_btn_broadcast(m: Message):
+    await m.answer(
+        "📣 <b>Xabar yuborish (Broadcast)</b>\n\n"
+        "Foydalanuvchilarga xabar tarqatish uchun quyidagicha yuboring:\n"
+        "<code>/broadcast Xabar matni</code>\n\n"
+        "Yoki biron xabarga reply qilib <code>/broadcast</code> deb yozing.",
+        reply_markup=admin_menu()
+    )
+
+
 @admin.message(Command("broadcast"))
 async def a_broadcast(m: Message, command: CommandObject):
     ids = [r["tg_id"] for r in db.q("SELECT tg_id FROM users WHERE banned=0")]
@@ -800,7 +1052,7 @@ async def a_broadcast(m: Message, command: CommandObject):
     else:
         return await m.answer("Format: /broadcast text (or reply to a message)")
     bg(broadcast(ids, send))
-    await m.answer(f"📣 Sending to {len(ids)} users started.")
+    await m.answer(f"📣 Sending to {len(ids)} users started.", reply_markup=admin_menu())
 
 
 @admin.message(Command("ban", "unban"))
@@ -809,24 +1061,21 @@ async def a_ban(m: Message, command: CommandObject):
     if not uid:
         return await m.answer("Format: /ban ID or /unban ID")
     db.run("UPDATE users SET banned=? WHERE tg_id=?", (1 if command.command == "ban" else 0, uid))
-    await m.answer("✅ Done.")
+    await m.answer("✅ Done.", reply_markup=admin_menu())
 
 
 # --------------------------------------------------------------- scheduler
 async def tick():
     t, mins = today(), minutes_now()
-    # close expired or past-date questions (questions opened via /post_now are closed only via /close_now)
     for qr in db.q("SELECT * FROM questions WHERE status='open' AND forced=0"):
         if qr["qdate"] < t or (qr["qdate"] == t and mins >= hm(cfg.close_time)):
             await close_question(qr)
-    # open today's question
     qt = db.one("SELECT * FROM questions WHERE qdate=? AND status='queued'", (t,))
     if qt and hm(cfg.open_time) <= mins < hm(cfg.close_time):
         await open_question(qt)
     elif qt and mins >= hm(cfg.close_time):
         db.run("UPDATE questions SET status='skipped' WHERE id=?", (qt["id"],))
     db.run("UPDATE questions SET status='skipped' WHERE status='queued' AND qdate<?", (t,))
-    # timed-out personal attempts
     for a in db.q("""SELECT a.* FROM attempts a JOIN questions qq ON qq.id=a.question_id
                      WHERE a.finished_at IS NULL AND a.started_at + qq.time_limit + 2 < ?""", (time.time(),)):
         qr = db.one("SELECT * FROM questions WHERE id=?", (a["question_id"],))
@@ -836,7 +1085,6 @@ async def tick():
                 await deliver_result(a["user_id"], qr, res, timed_out=True)
             except Exception:
                 pass
-    # 12:00 reminder
     if mins >= 12 * 60 and db.get_kv("reminder") != t:
         db.set_kv("reminder", t)
         tomorrow = (now().date() + timedelta(days=1)).isoformat()
@@ -847,7 +1095,6 @@ async def tick():
             await notify_admins(f"⚠️ Missing questions for: {', '.join(miss)}\nAdd them with /add next. Reserve: {reserve} days.")
         elif reserve < 7:
             await notify_admins(f"ℹ️ Only {reserve} queued question days left (keep at least 7).")
-    # Monday: post Weekly TOP-10 to channel
     if now().weekday() == 0 and mins >= 9 * 60 and db.get_kv("weekly") != t:
         db.set_kv("weekly", t)
         rows = ranking(*week_bounds(now().date() - timedelta(days=7)), limit=10)
@@ -856,7 +1103,6 @@ async def tick():
                 await bot.send_message(cfg.channel, "📅 <b>Weekly TOP-10</b>\n\n" + top_lines(rows))
             except Exception:
                 log.exception("Failed to post to channel")
-    # backup: hourly if changed (Render free tier has no persistent disk)
     await auto_backup()
 
 
@@ -881,7 +1127,7 @@ async def auto_backup(force=False):
         return
     _last_backup["ts"], _last_backup["sig"] = time.time(), sig
     if sig[0] == 0 and sig[1] == 0:
-        return  # avoid overwriting a good backup with an empty database
+        return
     path = os.path.join(tempfile.gettempdir(), "league_backup.db")
     db.backup(path)
     try:
@@ -908,7 +1154,6 @@ def _restore_from(path):
 
 
 async def auto_restore():
-    """Restores from the admin's pinned backup file if the database is empty."""
     if db.one("SELECT COUNT(*) c FROM users")["c"] or db.one("SELECT COUNT(*) c FROM questions")["c"]:
         return
     for a in cfg.admins:
@@ -939,16 +1184,17 @@ async def cmd_restore(m: Message):
     finally:
         if os.path.exists(path):
             os.remove(path)
-    await m.answer("✅ Database restored.")
+    await m.answer("✅ Database restored.", reply_markup=admin_menu())
 
 
 @admin.message(Command("backup"))
+@admin.message(F.text == BTN_ADMIN_BACKUP)
 async def cmd_backup(m: Message):
     await auto_backup(force=True)
+    await m.answer("💾 Zaxira nusxa (backup) yaratildi va saqlandi.", reply_markup=admin_menu())
 
 
 async def start_keepalive():
-    """Render Web Service listens on a port; UptimeRobot pings this endpoint."""
     from aiohttp import web
     app = web.Application()
 
@@ -982,14 +1228,21 @@ async def main():
     dp.include_router(admin)
     dp.include_router(user)
     await bot.set_my_commands([
-        BotCommand(command="today", description="Today's question"), BotCommand(command="me", description="My stats"),
-        BotCommand(command="top", description="Monthly TOP-20"), BotCommand(command="week", description="Weekly TOP-10"),
-        BotCommand(command="invite", description="Invite link"), BotCommand(command="rules", description="Rules"),
-        BotCommand(command="name", description="Change name")])
+        BotCommand(command="today", description="Today's question"),
+        BotCommand(command="me", description="My stats"),
+        BotCommand(command="top", description="Monthly TOP-20"),
+        BotCommand(command="week", description="Weekly TOP-10"),
+        BotCommand(command="invite", description="Invite link"),
+        BotCommand(command="rules", description="Rules"),
+        BotCommand(command="name", description="Change name")
+    ])
     for aid in cfg.admins:
         try:
             await bot.set_my_commands([
-                BotCommand(command="admin", description="Admin commands & guide"),
+                BotCommand(command="admin", description="Admin paneli va boshqaruv"),
+                BotCommand(command="add", description="Savol qo'shish"),
+                BotCommand(command="queue", description="Savollar navbati"),
+                BotCommand(command="stats", description="Bot statistikasi"),
             ], scope=BotCommandScopeChat(chat_id=aid))
         except Exception:
             log.exception("Failed to set /admin command for admin %s", aid)
