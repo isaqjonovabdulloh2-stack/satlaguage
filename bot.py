@@ -965,6 +965,18 @@ async def a_del(m: Message, command: CommandObject):
 
 
 @admin.message(Command("sol"))
+
+@admin.message(Command("testnoi"))
+async def a_testnoi(m: Message, command: CommandObject):
+    qid = 1
+    if command.args and command.args.strip().isdigit():
+        qid = int(command.args.strip())
+    qr = db.one("SELECT * FROM questions WHERE id=?", (qid,))
+    if not qr:
+        return await m.answer(f"❌ Test question #{qid} not found.")
+    db.run("DELETE FROM attempts WHERE question_id=?", (qid,))
+    db.run("DELETE FROM questions WHERE id=?", (qid,))
+    await m.answer(f"✅ Test question #{qid} and its attempts have been deleted.", reply_markup=admin_menu())
 async def a_sol(m: Message, command: CommandObject):
     p = (command.args or "").split()
     if len(p) != 2 or not p[0].isdigit():
