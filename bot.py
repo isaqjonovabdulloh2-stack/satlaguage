@@ -927,10 +927,18 @@ async def a_queue(m: Message):
     rows = db.q("SELECT * FROM questions WHERE status IN ('queued','open') ORDER BY qdate LIMIT 45")
     if not rows:
         return await m.answer("📋 Queue is empty. Press the button to add a new question.", reply_markup=admin_menu())
-    lines = [f"#{r['id']} · {r['qdate']} · {r['answers']} · {r['time_limit']}s · {r['status']}"
-             f"{' · 📹' if r['solution_url'] else ''}" for r in rows]
-    await m.answer("📋 <b>Queue</b>\n" + "\n".join(lines) + f"\n\nReserve: {sum(r['status']=='queued' for r in rows)} days",
-                   reply_markup=admin_menu())
+    for r in rows:
+        txt = f"#{r['id']} · {r['qdate']} · {r['answers']} · {r['time_limit']}s · {r['status']}{' · 📹' if r['solution_url'] else ''}"
+        if r['kind'] == 'photo' and r['file_id']:
+            try:
+                await bot.send_photo(m.chat.id, r['file_id'], caption=txt)
+            except Exception:
+                await m.answer(txt)
+        else:
+            body_preview = f"\n📄 {esc(r['body'][:100])}" if r['body'] else ""
+            await m.answer(txt + body_preview)
+    reserve_count = sum(1 for r in rows if r['status'] == 'queued')
+    await m.answer(f"📋 <b>Queue Summary</b>\nTotal: {len(rows)} questions\nReserve: {reserve_count} days", reply_markup=admin_menu())
 
 
 @admin.message(Command("preview"))
