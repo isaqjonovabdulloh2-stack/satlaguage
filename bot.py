@@ -1213,7 +1213,8 @@ async def tick():
 # ------------------------------------------------- backup / restore / keep-alive
 _last_backup = {"ts": 0.0, "sig": None, "qsig": None, "mid": None}
 QUESTION_BACKUP_GAP = 15      # seconds: a changed question list is backed up almost immediately
-NORMAL_BACKUP_GAP = 3600      # seconds: everything else (attempts, users) at most once per hour
+NORMAL_BACKUP_GAP = 300       # seconds: everything else (attempts, users) at most every 5 minutes
+_backup_blocked = False       # True if a backup exists but could not be restored: never overwrite it with an empty DB
 
 
 def _sig():
@@ -1231,70 +1232,105 @@ def _qsig():
     return hashlib.md5(repr([tuple(r) for r in rows]).encode("utf-8")).hexdigest()
 
 
-async def auto_backup(force=False):
+async def auto_backup(force=False, final=False):
+    """Send + pin a backup. Returns True only if a backup was really sent.
+    final=True (used on shutdown) ignores the time gap but still skips if nothing changed."""
+    if _backup_blocked:
+        log.warning("Backup skipped: restore from the pinned backup failed, so I will not overwrite it.")
+        return False
     qsig = _qsig()
     q_changed = qsig != _last_backup["qsig"]
     gap = QUESTION_BACKUP_GAP if q_changed else NORMAL_BACKUP_GAP
-    if time.time() - _last_backup["ts"] < gap and not force:
-        return
+    if time.time() - _last_backup["ts"] < gap and not (force or final):
+        return False
     sig = _sig()
     if sig == _last_backup["sig"] and not q_changed and not force:
         _last_backup["ts"] = time.time()
-        return
+        return False
     _last_backup["ts"] = time.time()
     if sig[0] == 0 and sig[1] == 0:
-        return                      # nothing worth saving yet
+        return False                # nothing worth saving yet
     path = os.path.join(tempfile.gettempdir(), "league_backup.db")
     db.backup(path)
+    # on shutdown aiogram may already be closing the main session, so use a short-lived Bot object
+    sender = Bot(cfg.token) if final else bot
+    ok = False
     try:
-        m = await bot.send_document(
+        m = await sender.send_document(
             BACKUP_ADMIN_ID,
             FSInputFile(path, filename="league.db"),
             caption=f"💾 league.db backup ({now():%Y-%m-%d %H:%M})",
             disable_notification=True,
         )
-        await bot.pin_chat_message(BACKUP_ADMIN_ID, m.message_id, disable_notification=True)
+        await sender.pin_chat_message(BACKUP_ADMIN_ID, m.message_id, disable_notification=True)
         old = _last_backup["mid"]
         if old:
             try:
-                await bot.unpin_chat_message(BACKUP_ADMIN_ID, old)   # keep only the newest backup pinned
+                await sender.unpin_chat_message(BACKUP_ADMIN_ID, old)   # keep only the newest backup pinned
             except Exception:
                 pass
         # remember only after a SUCCESSFUL send, so a failed send is retried
         _last_backup.update(sig=sig, qsig=qsig, mid=m.message_id)
+        ok = True
     except Exception:
         log.exception("Failed to send backup")
     finally:
+        if final:
+            try:
+                await sender.session.close()
+            except Exception:
+                pass
         if os.path.exists(path):
             os.remove(path)
+    return ok
 
 
 def _restore_from(path):
+    global _backup_blocked
     src = sqlite3.connect(path)
     try:
         src.backup(db.conn)
     finally:
         src.close()
     db.init()
+    _backup_blocked = False
 
 
 async def auto_restore():
+    """After a redeploy Render has no disk: load the pinned league.db. Never lets an empty DB replace the backup."""
+    global _backup_blocked
     if db.one("SELECT COUNT(*) c FROM users")["c"] or db.one("SELECT COUNT(*) c FROM questions")["c"]:
         return
-    for a in cfg.admins:
+    admins = list(dict.fromkeys([BACKUP_ADMIN_ID, *cfg.admins]))
+    found_backup = False
+    for attempt in range(3):                      # Telegram may be briefly unreachable right after a deploy
+        for a in admins:
+            try:
+                chat = await bot.get_chat(a)
+                pm = chat.pinned_message
+                if pm and pm.document and pm.document.file_name == "league.db":
+                    found_backup = True
+                    path = os.path.join(tempfile.gettempdir(), "restore.db")
+                    await bot.download(pm.document, destination=path)
+                    try:
+                        _restore_from(path)
+                    finally:
+                        if os.path.exists(path):
+                            os.remove(path)
+                    _last_backup.update(sig=_sig(), qsig=_qsig(), mid=pm.message_id, ts=time.time())
+                    log.info("Database restored from pinned backup")
+                    await notify_admins("♻️ Database automatically restored from the latest backup.")
+                    return
+            except Exception:
+                log.exception("auto_restore error (attempt %s, admin %s)", attempt + 1, a)
+        await asyncio.sleep(3)
+    if found_backup:
+        _backup_blocked = True
+        log.error("A pinned backup exists but could not be restored: automatic backups paused to protect it.")
         try:
-            chat = await bot.get_chat(a)
-            pm = chat.pinned_message
-            if pm and pm.document and pm.document.file_name == "league.db":
-                path = os.path.join(tempfile.gettempdir(), "restore.db")
-                await bot.download(pm.document, destination=path)
-                _restore_from(path)
-                os.remove(path)
-                log.info("Database restored from pinned backup")
-                await notify_admins("♻️ Database automatically restored from the latest backup.")
-                return
+            await notify_admins("⚠️ <b>Database could NOT be restored</b> from the pinned backup. Automatic backups are paused so the old backup is not overwritten. Send the <code>league.db</code> file with caption <code>/restore</code>.")
         except Exception:
-            log.exception("auto_restore error")
+            pass
 
 
 @admin.message(F.document & F.caption.regexp(r"^/restore\b"))
@@ -1309,14 +1345,17 @@ async def cmd_restore(m: Message):
     finally:
         if os.path.exists(path):
             os.remove(path)
+    _last_backup.update(sig=_sig(), qsig=_qsig(), ts=time.time())
     await m.answer("✅ Database restored.", reply_markup=admin_menu())
 
 
 @admin.message(Command("backup"))
 @admin.message(F.text == BTN_ADMIN_BACKUP)
 async def cmd_backup(m: Message):
-    await auto_backup(force=True)
-    await m.answer("💾 Database backup created and saved.", reply_markup=admin_menu())
+    ok = await auto_backup(force=True)
+    await m.answer("💾 Database backup created and saved." if ok else
+                   "⚠️ Backup was NOT sent (database is empty, a restore problem paused backups, or sending failed). See the logs.",
+                   reply_markup=admin_menu())
 
 
 async def start_keepalive():
@@ -1377,7 +1416,13 @@ async def main():
     except Exception:
         log.exception("Failed to set menu button")
     bg(scheduler())
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)           # returns on SIGTERM/SIGINT (Render stops the old instance on redeploy)
+    finally:
+        try:
+            await asyncio.wait_for(auto_backup(final=True), timeout=20)   # last save before the disk disappears
+        except Exception:
+            log.exception("Final backup before shutdown failed")
 
 
 if __name__ == "__main__":
