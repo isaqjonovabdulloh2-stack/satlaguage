@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import hashlib
 import html
 import io
 import logging
@@ -1112,7 +1113,7 @@ async def tick():
         reserve = db.one("SELECT COUNT(*) c FROM questions WHERE status='queued'")["c"]
         miss = [d for d in (t, tomorrow) if d not in have]
         if miss:
-            await notify_admins(f"⚠️ <b>Diqqat!</b> Quyidagi sanaga savol kiritilmagan: <code>{', '.join(miss)}</code> (1 kun oldin ogohlantirish). Iltimos, /add orqali qo'shing. Zaxira: {reserve} kun.")
+            await notify_admins(f"⚠️ <b>Attention!</b> No question is scheduled for: <code>{', '.join(miss)}</code>. Please add one with /add. Reserve: {reserve} day(s).")
         elif reserve < 7:
             await notify_admins(f"ℹ️ Only {reserve} queued question days left (keep at least 7).")
     if now().weekday() == 0 and mins >= 9 * 60 and db.get_kv("weekly") != t:
@@ -1127,7 +1128,9 @@ async def tick():
 
 
 # ------------------------------------------------- backup / restore / keep-alive
-_last_backup = {"ts": 0.0, "sig": None}
+_last_backup = {"ts": 0.0, "sig": None, "qsig": None, "mid": None}
+QUESTION_BACKUP_GAP = 15      # seconds: a changed question list is backed up almost immediately
+NORMAL_BACKUP_GAP = 3600      # seconds: everything else (attempts, users) at most once per hour
 
 
 def _sig():
@@ -1138,16 +1141,26 @@ def _sig():
     return tuple(r)
 
 
+def _qsig():
+    """Fingerprint of the whole question table (add / delete / edit / status change)."""
+    rows = db.q("SELECT id, qdate, kind, file_id, body, answers, time_limit, solution_url, status, forced "
+                "FROM questions ORDER BY id")
+    return hashlib.md5(repr([tuple(r) for r in rows]).encode("utf-8")).hexdigest()
+
+
 async def auto_backup(force=False):
-    if time.time() - _last_backup["ts"] < 3600 and not force:
+    qsig = _qsig()
+    q_changed = qsig != _last_backup["qsig"]
+    gap = QUESTION_BACKUP_GAP if q_changed else NORMAL_BACKUP_GAP
+    if time.time() - _last_backup["ts"] < gap and not force:
         return
     sig = _sig()
-    if sig == _last_backup["sig"] and not force:
+    if sig == _last_backup["sig"] and not q_changed and not force:
         _last_backup["ts"] = time.time()
         return
-    _last_backup["ts"], _last_backup["sig"] = time.time(), sig
+    _last_backup["ts"] = time.time()
     if sig[0] == 0 and sig[1] == 0:
-        return
+        return                      # nothing worth saving yet
     path = os.path.join(tempfile.gettempdir(), "league_backup.db")
     db.backup(path)
     try:
@@ -1158,10 +1171,19 @@ async def auto_backup(force=False):
             disable_notification=True,
         )
         await bot.pin_chat_message(BACKUP_ADMIN_ID, m.message_id, disable_notification=True)
+        old = _last_backup["mid"]
+        if old:
+            try:
+                await bot.unpin_chat_message(BACKUP_ADMIN_ID, old)   # keep only the newest backup pinned
+            except Exception:
+                pass
+        # remember only after a SUCCESSFUL send, so a failed send is retried
+        _last_backup.update(sig=sig, qsig=qsig, mid=m.message_id)
     except Exception:
         log.exception("Failed to send backup")
-    if os.path.exists(path):
-        os.remove(path)
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
 
 
 def _restore_from(path):
