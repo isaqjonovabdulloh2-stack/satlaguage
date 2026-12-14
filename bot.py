@@ -391,7 +391,7 @@ class Rename(StatesGroup):
 
 
 def welcome():
-    return ("🏆 <b>SAT 800 League</b>\n\nOne challenging SAT Math question every day at 20:00. TOP-20 take a hard mock at the end of the month.\n\n"
+    return ("🏆 <b>SAT 800 League</b>\n\nOne challenging SAT Math question every day at 20:00 (Tashkent time). TOP-20 take a hard mock at the end of the month.\n\n"
             "/today — today's question\n/me — my stats\n/top — monthly TOP-20\n/week — weekly TOP-10\n"
             "/invite — invite link\n/rules — rules\n/name — change name\n\n"
             f"Subscribe to {cfg.channel} to participate: {channel_link()}")
