@@ -135,6 +135,33 @@ def hm(s):
     return int(h) * 60 + int(m)
 
 
+_HM_FIND = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
+
+
+def q_open(qr):
+    """Opening time (HH:MM) of this question: its own, or the global default."""
+    return (qr["open_at"] if "open_at" in qr.keys() else None) or cfg.open_time
+
+
+def q_close(qr):
+    return (qr["close_at"] if "close_at" in qr.keys() else None) or cfg.close_time
+
+
+def parse_window(text):
+    """'20:00-23:30' -> ('20:00','23:30'); '21:15' -> ('21:15', None); 'default' -> (None, None).
+    Raises ValueError for anything else or when opening >= closing."""
+    t = (text or "").strip().lower()
+    if t in ("", "-", "skip", "/skip") or t.startswith(("default", "standart", "std")):
+        return None, None
+    found = [f"{int(h):02d}:{m}" for h, m in _HM_FIND.findall(t)]
+    if len(found) not in (1, 2):
+        raise ValueError("window")
+    o, c = found[0], (found[1] if len(found) == 2 else None)
+    if hm(o) >= hm(c or cfg.close_time):
+        raise ValueError("order")
+    return o, c
+
+
 def minutes_now():
     n = now()
     return n.hour * 60 + n.minute
@@ -269,7 +296,7 @@ async def open_question(qr):
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="▶️ Start", callback_data=f"start:{qr['id']}")]])
     text = (f"🔥 <b>SAT 800 League</b>\n\nToday's question ({qr['qdate']}) is ready — Module 2 level.\n"
-            f"⏱ Time: {fmt_dur(qr['time_limit'])}. Open until {cfg.close_time}.\n"
+            f"⏱ Time: {fmt_dur(qr['time_limit'])}. Open until {q_close(qr)}.\n"
             "One attempt only. Your personal timer starts when you press \"Start\".")
     ids = [r["tg_id"] for r in db.q("SELECT tg_id FROM users WHERE banned=0")]
 
@@ -324,11 +351,11 @@ def finalize(att, qr, answer, correct, elapsed):
 async def deliver_result(uid, qr, res, timed_out=False):
     if timed_out:
         await bot.send_message(uid, "⏰ <b>Time's up.</b> 0 points for this question, streak reset to 0.\n"
-                                    f"The correct answer will be posted at {cfg.close_time}.")
+                                    f"The correct answer will be posted at {q_close(qr)}.")
         return
     if res["points"] == 0:
         await bot.send_message(uid, "❌ <b>Incorrect answer.</b> 0 points, streak reset to 0.\n"
-                                    f"The correct answer will be posted at {cfg.close_time}.")
+                                    f"The correct answer will be posted at {q_close(qr)}.")
         return
     u = db.one("SELECT full_name FROM users WHERE tg_id=?", (uid,))
     rank = daily_rank(qr["id"], uid)
@@ -443,7 +470,8 @@ async def cmd_today(m: Message):
         return
     qr = db.one("SELECT * FROM questions WHERE status='open' ORDER BY qdate DESC LIMIT 1")
     if not qr:
-        return await m.answer(f"No open question right now. New questions open daily at {cfg.open_time}.")
+        nq = db.one("SELECT * FROM questions WHERE status='queued' AND qdate>=? ORDER BY qdate LIMIT 1", (today(),))
+        return await m.answer(f"No open question right now. The next question opens at {q_open(nq) if nq else cfg.open_time}.")
     att = db.one("SELECT * FROM attempts WHERE question_id=? AND user_id=?", (qr["id"], m.from_user.id))
     if att and att["finished_at"]:
         return await m.answer("You have already answered today's question. ✅")
@@ -580,10 +608,12 @@ You can manage the bot via the menu buttons or using the commands below:
 ➕ <b>Add Question:</b>
 • Button: <b>➕ Add Question</b> (step-by-step wizard)
 • Command: <code>/add 2027-01-05 | B | 180</code> (or <code>/add next | 3/4; 0.75 | 240</code>)
+• With opening/closing time: <code>/add next | B | 180 | 20:00-23:30</code> (only <code>21:15</code> = opening time only)
 
 📋 <b>Question Management:</b>
 • <code>/queue</code> — Question queue and reserve days
 • <code>/preview ID</code> — Preview a question
+• <code>/settime ID 20:00-23:30</code> — Set when a question opens/closes (<code>default</code> resets)
 • <code>/del ID</code> — Delete a question (if no attempts made yet)
 • <code>/sol ID url</code> — Attach video solution URL
 • <code>/post_now ID</code> — Open question immediately (for testing)
@@ -606,6 +636,7 @@ class AddQuestionStates(StatesGroup):
     waiting_for_date = State()
     waiting_for_answer = State()
     waiting_for_time = State()
+    waiting_for_window = State()
 
 
 def next_free_date():
@@ -725,7 +756,7 @@ async def a_start_add_wizard(m: Message, state: FSMContext):
         resize_keyboard=True
     )
     await m.answer(
-        "📝 <b>Add New Question (1/4)</b>\n\n"
+        "📝 <b>Add New Question (1/5)</b>\n\n"
         "Please send the question <b>image</b> or <b>text</b>:\n"
         "<i>(When sending a photo, you can also include text in the photo caption)</i>",
         reply_markup=kb
@@ -770,7 +801,7 @@ async def a_add_problem(m: Message, state: FSMContext):
         resize_keyboard=True
     )
     await m.answer(
-        f"📅 <b>Publication Date (2/4)</b>\n\n"
+        f"📅 <b>Publication Date (2/5)</b>\n\n"
         f"When should this question be published?\n\n"
         f"Recommended: <code>{suggested}</code> or <code>next</code>\n"
         f"Examples:\n• <code>{suggested}</code>\n• <code>next</code>\n• <code>today</code> or <code>tomorrow</code>",
@@ -808,7 +839,7 @@ async def a_add_date(m: Message, state: FSMContext):
         resize_keyboard=True
     )
     await m.answer(
-        "🔑 <b>Correct Answer (3/4)</b>\n\n"
+        "🔑 <b>Correct Answer (3/5)</b>\n\n"
         "What is the correct answer to this question?\n\n"
         "• Multiple choice: <b>A</b>, <b>B</b>, <b>C</b>, or <b>D</b>\n"
         "• Grid-in (free response): e.g. <code>3/4; 0.75</code> or <code>42</code>",
@@ -837,7 +868,7 @@ async def a_add_answer(m: Message, state: FSMContext):
         resize_keyboard=True
     )
     await m.answer(
-        "⏱ <b>Time Limit (4/4)</b>\n\n"
+        "⏱ <b>Time Limit (4/5)</b>\n\n"
         "How much time should be given for this question?\n\n"
         "Choose one of the options below or type your own:\n"
         "Examples: <code>3 min</code>, <code>180 sec</code>, <code>1 hour</code>, or simply <code>180</code>:",
@@ -861,20 +892,49 @@ async def a_add_time(m: Message, state: FSMContext):
             "Please enter e.g.: <code>3 min</code>, <code>180 sec</code>, or <code>1 hour</code>:"
         )
     
+    await state.update_data(limit=limit)
+    await state.set_state(AddQuestionStates.waiting_for_window)
+    kb = ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=f"Default ({cfg.open_time}-{cfg.close_time})")],
+            [KeyboardButton(text="❌ Cancel")]
+        ],
+        resize_keyboard=True
+    )
+    await m.answer(
+        "🕗 <b>Opening & Closing Time (5/5)</b>\n\n"
+        "When should this question open and close (Tashkent time)?\n\n"
+        "• Both: <code>20:00-23:30</code>\n"
+        "• Opening time only: <code>21:15</code> (closes at the default time)\n"
+        f"• Or press the Default button ({cfg.open_time}-{cfg.close_time})",
+        reply_markup=kb
+    )
+
+
+@admin.message(AddQuestionStates.waiting_for_window, F.text)
+async def a_add_window(m: Message, state: FSMContext):
+    if m.text in {"❌ Cancel", "❌ Bekor qilish", "/cancel"}:
+        await state.clear()
+        return await m.answer("❌ Question creation cancelled.", reply_markup=admin_menu())
+    try:
+        o_at, c_at = parse_window(m.text)
+    except ValueError:
+        return await m.answer("❌ Invalid time. Use <code>20:00-23:30</code>, or <code>21:15</code>, or press Default. "
+                              "The opening time must be earlier than the closing time.")
     data = await state.get_data()
     await state.clear()
-    
+    limit = data["limit"]
     cur = db.run(
-        "INSERT INTO questions(qdate, kind, file_id, body, answers, time_limit) VALUES(?,?,?,?,?,?)",
-        (data["qdate"], data["kind"], data["file_id"], data["body"], data["answers"], limit)
+        "INSERT INTO questions(qdate, kind, file_id, body, answers, time_limit, open_at, close_at) VALUES(?,?,?,?,?,?,?,?)",
+        (data["qdate"], data["kind"], data["file_id"], data["body"], data["answers"], limit, o_at, c_at)
     )
     qid = cur.lastrowid
-    dur_text = fmt_dur(limit)
     await m.answer(
         f"✅ <b>Question successfully saved! (#{qid})</b>\n\n"
         f"📅 Date: <b>{data['qdate']}</b>\n"
         f"🔑 Correct answer: <b>{esc(data['answers'])}</b>\n"
-        f"⏱ Time limit: <b>{dur_text}</b> ({limit} seconds)\n\n"
+        f"⏱ Time limit: <b>{fmt_dur(limit)}</b> ({limit} seconds)\n"
+        f"🕗 Opens <b>{o_at or cfg.open_time}</b>, closes <b>{c_at or cfg.close_time}</b>\n\n"
         f"Preview question: /preview {qid}",
         reply_markup=admin_menu()
     )
@@ -886,12 +946,14 @@ async def add_question(m: Message):
     first, _, rest = raw.partition("\n")
     args = first.split(None, 1)[1] if len(first.split(None, 1)) > 1 else ""
     parts = [p.strip() for p in args.split("|")]
-    usage = "Format: <code>/add 2027-01-05 | B | 180</code> (date or next | answer | seconds)"
+    usage = ("Format: <code>/add 2027-01-05 | B | 180 | 20:00-23:30</code>\n"
+             "(date or next | answer | seconds | optional opening-closing time)")
     if len(parts) < 2 or not parts[1]:
         return await m.answer(usage)
     try:
         d = next_free_date() if parts[0].lower() in ("next", "keyingi") else parse_date_input(parts[0])
         limit = int(parts[2]) if len(parts) > 2 and parts[2] else cfg.default_time
+        o_at, c_at = parse_window(" ".join(parts[3:])) if len(parts) > 3 else (None, None)
     except ValueError:
         return await m.answer(usage)
     if db.one("SELECT 1 FROM questions WHERE qdate=?", (d,)):
@@ -902,9 +964,10 @@ async def add_question(m: Message):
         kind, fid, body = "text", None, rest.strip()
     else:
         return await m.answer("Send a question photo (with /add ... caption) or write the question text on following lines.")
-    cur = db.run("INSERT INTO questions(qdate, kind, file_id, body, answers, time_limit) VALUES(?,?,?,?,?,?)",
-                 (d, kind, fid, body, parts[1], limit))
-    await m.answer(f"✅ Question #{cur.lastrowid} added: {d} | {parts[1]} | {limit}s\n/preview {cur.lastrowid}",
+    cur = db.run("INSERT INTO questions(qdate, kind, file_id, body, answers, time_limit, open_at, close_at) VALUES(?,?,?,?,?,?,?,?)",
+                 (d, kind, fid, body, parts[1], limit, o_at, c_at))
+    win = f" | 🕗 {o_at or cfg.open_time}–{c_at or cfg.close_time}"
+    await m.answer(f"✅ Question #{cur.lastrowid} added: {d} | {parts[1]} | {limit}s{win}\n/preview {cur.lastrowid}",
                    reply_markup=admin_menu())
 
 
@@ -929,7 +992,7 @@ async def a_queue(m: Message):
     if not rows:
         return await m.answer("📋 Queue is empty. Press the button to add a new question.", reply_markup=admin_menu())
     for r in rows:
-        txt = f"#{r['id']} · {r['qdate']} · {r['answers']} · {r['time_limit']}s · {r['status']}{' · 📹' if r['solution_url'] else ''}"
+        txt = f"#{r['id']} · {r['qdate']} · {r['answers']} · {r['time_limit']}s · {r['status']} · 🕗 {q_open(r)}–{q_close(r)}{' · 📹' if r['solution_url'] else ''}"
         if r['kind'] == 'photo' and r['file_id']:
             try:
                 await bot.send_photo(m.chat.id, r['file_id'], caption=txt)
@@ -940,6 +1003,26 @@ async def a_queue(m: Message):
             await m.answer(txt + body_preview)
     reserve_count = sum(1 for r in rows if r['status'] == 'queued')
     await m.answer(f"📋 <b>Queue Summary</b>\nTotal: {len(rows)} questions\nReserve: {reserve_count} days", reply_markup=admin_menu())
+
+
+@admin.message(Command("settime"))
+async def a_settime(m: Message, command: CommandObject):
+    qid = arg_id(command)
+    usage = "Format: <code>/settime ID 20:00-23:30</code> (or <code>/settime ID default</code>)"
+    if not qid:
+        return await m.answer(usage)
+    qr = db.one("SELECT * FROM questions WHERE id=?", (qid,))
+    if not qr:
+        return await m.answer(f"Question #{qid} not found.")
+    if qr["status"] not in ("queued", "open"):
+        return await m.answer(f"Question #{qid} is already {qr['status']}.")
+    rest = command.args.split(None, 1)[1] if len(command.args.split(None, 1)) > 1 else ""
+    try:
+        o_at, c_at = parse_window(rest)
+    except ValueError:
+        return await m.answer("❌ Invalid time.\n" + usage + "\nThe opening time must be earlier than the closing time.")
+    db.run("UPDATE questions SET open_at=?, close_at=? WHERE id=?", (o_at, c_at, qid))
+    await m.answer(f"✅ Question #{qid} ({qr['qdate']}) opens at <b>{o_at or cfg.open_time}</b> and closes at <b>{c_at or cfg.close_time}</b>.")
 
 
 @admin.message(Command("preview"))
@@ -1089,12 +1172,12 @@ async def a_ban(m: Message, command: CommandObject):
 async def tick():
     t, mins = today(), minutes_now()
     for qr in db.q("SELECT * FROM questions WHERE status='open' AND forced=0"):
-        if qr["qdate"] < t or (qr["qdate"] == t and mins >= hm(cfg.close_time)):
+        if qr["qdate"] < t or (qr["qdate"] == t and mins >= hm(q_close(qr))):
             await close_question(qr)
     qt = db.one("SELECT * FROM questions WHERE qdate=? AND status='queued'", (t,))
-    if qt and hm(cfg.open_time) <= mins < hm(cfg.close_time):
+    if qt and hm(q_open(qt)) <= mins < hm(q_close(qt)):
         await open_question(qt)
-    elif qt and mins >= hm(cfg.close_time):
+    elif qt and mins >= hm(q_close(qt)):
         db.run("UPDATE questions SET status='skipped' WHERE id=?", (qt["id"],))
     db.run("UPDATE questions SET status='skipped' WHERE status='queued' AND qdate<?", (t,))
     for a in db.q("""SELECT a.* FROM attempts a JOIN questions qq ON qq.id=a.question_id
@@ -1143,7 +1226,7 @@ def _sig():
 
 def _qsig():
     """Fingerprint of the whole question table (add / delete / edit / status change)."""
-    rows = db.q("SELECT id, qdate, kind, file_id, body, answers, time_limit, solution_url, status, forced "
+    rows = db.q("SELECT id, qdate, kind, file_id, body, answers, time_limit, solution_url, status, forced, open_at, close_at "
                 "FROM questions ORDER BY id")
     return hashlib.md5(repr([tuple(r) for r in rows]).encode("utf-8")).hexdigest()
 
