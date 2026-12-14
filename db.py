@@ -69,6 +69,11 @@ CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 
 def init():
     conn.executescript(SCHEMA)
+    # migration: per-question opening / closing time (HH:MM). NULL = use the global OPEN_TIME / CLOSE_TIME
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(questions)")}
+    for c in ("open_at", "close_at"):
+        if c not in cols:
+            conn.execute(f"ALTER TABLE questions ADD COLUMN {c} TEXT")
 
 
 def q(sql, args=()):
