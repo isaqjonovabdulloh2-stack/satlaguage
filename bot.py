@@ -1112,7 +1112,7 @@ async def tick():
         reserve = db.one("SELECT COUNT(*) c FROM questions WHERE status='queued'")["c"]
         miss = [d for d in (t, tomorrow) if d not in have]
         if miss:
-            await notify_admins(f"⚠️ Missing questions for: {', '.join(miss)}\nAdd them with /add next. Reserve: {reserve} days.")
+            await notify_admins(f"⚠️ <b>Diqqat!</b> Quyidagi sanaga savol kiritilmagan: <code>{', '.join(miss)}</code> (1 kun oldin ogohlantirish). Iltimos, /add orqali qo'shing. Zaxira: {reserve} kun.")
         elif reserve < 7:
             await notify_admins(f"ℹ️ Only {reserve} queued question days left (keep at least 7).")
     if now().weekday() == 0 and mins >= 9 * 60 and db.get_kv("weekly") != t:
