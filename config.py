@@ -15,6 +15,8 @@ class Config:
     default_time: int = int(os.getenv("DEFAULT_TIME", "180"))
     tz: str = os.getenv("TZ", "Asia/Tashkent")
     db_path: str = os.getenv("DB_PATH", "league.db")
+    # 1 = the question is sent to everybody automatically when it opens (no "Start" button); 0 = old behaviour
+    auto_start: bool = os.getenv("AUTO_START", "1").strip().lower() not in ("0", "false", "no")
     mini_app_url: str = os.getenv("MINI_APP_URL", "https://slope.uz").strip()
 
 
