@@ -39,6 +39,7 @@ bot = Bot(cfg.token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 admin = Router()
 user = Router()
 admin.message.filter(F.from_user.id.in_(cfg.admins))
+admin.callback_query.filter(F.from_user.id.in_(cfg.admins))
 _tasks = set()
 esc = html.escape
 MEDALS = ["🥇", "🥈", "🥉"]
@@ -61,13 +62,14 @@ BTN_ADMIN_QUEUE = "📋 Question Queue"
 BTN_ADMIN_STATS = "📊 Statistics"
 BTN_ADMIN_BROADCAST = "📣 Broadcast"
 BTN_ADMIN_BACKUP = "💾 Backup"
+BTN_ADMIN_DEL = "🗑 Delete Question"
 BTN_ADMIN_TO_USER = "👤 User Mode"
 BTN_ADMIN_HELP = "🛠 Help / Commands"
 BTN_USER_TO_ADMIN = "⚙️ Admin Panel"
 
 ADMIN_MENU_TEXTS = {
     BTN_ADMIN_ADD, BTN_ADMIN_QUEUE, BTN_ADMIN_STATS,
-    BTN_ADMIN_BROADCAST, BTN_ADMIN_BACKUP, BTN_ADMIN_TO_USER,
+    BTN_ADMIN_BROADCAST, BTN_ADMIN_BACKUP, BTN_ADMIN_TO_USER, BTN_ADMIN_DEL,
     BTN_ADMIN_HELP, BTN_USER_TO_ADMIN, "❌ Cancel", "❌ Bekor qilish"
 }
 
@@ -93,7 +95,8 @@ def admin_menu():
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_ADMIN_ADD)],
-            [KeyboardButton(text=BTN_ADMIN_QUEUE), KeyboardButton(text=BTN_ADMIN_STATS)],
+            [KeyboardButton(text=BTN_ADMIN_QUEUE), KeyboardButton(text=BTN_ADMIN_DEL)],
+            [KeyboardButton(text=BTN_ADMIN_STATS)],
             [KeyboardButton(text=BTN_ADMIN_BROADCAST), KeyboardButton(text=BTN_ADMIN_BACKUP)],
             [KeyboardButton(text=BTN_ADMIN_TO_USER), KeyboardButton(text=BTN_ADMIN_HELP)],
         ],
@@ -646,7 +649,8 @@ You can manage the bot via the menu buttons or using the commands below:
 Questions are numbered #1, #2, #3 … in date order — use that number everywhere.
 • <code>/preview 3</code> — Preview question #3
 • <code>/settime 3 20:00-20:03</code> or simply <code>#3 20:00-20:03</code> — Change when question #3 opens/closes (<code>default</code> resets)
-• <code>/del 3</code> — Delete a question (if no attempts made yet)
+• <b>🗑 Delete Question</b> button — pick questions from a list, then confirm
+• <code>/del 3</code> or <code>/del 3 4 5</code> — Delete question(s); asks for confirmation (a question with results is deleted together with them)
 • <code>/sol 3 url</code> — Attach video solution URL
 • <code>/post_now 3</code> — Open question immediately (for testing)
 • <code>/close_now</code> — Close currently open questions
@@ -1098,16 +1102,108 @@ async def a_preview(m: Message, command: CommandObject):
                    f"🕗 {q_open(qr)}–{q_close(qr)}")
 
 
+def _attempt_count(qid):
+    return db.one("SELECT COUNT(*) c FROM attempts WHERE question_id=?", (qid,))["c"]
+
+
+def _del_confirm_text(rows):
+    lines = []
+    for r in rows:
+        n = _attempt_count(r["id"])
+        lines.append(f"• #{qnum(r)} · {r['qdate']} · {r['status']}" + (f" · ⚠️ {n} attempts" if n else ""))
+    text = "🗑 <b>Delete these question(s)?</b>\n\n" + "\n".join(lines)
+    if any(_attempt_count(r["id"]) for r in rows):
+        text += ("\n\n⚠️ Some of them already have results. Deleting removes those attempts and the points "
+                 "from the rankings. This cannot be undone.")
+    return text
+
+
+def _del_confirm_kb(ids):
+    joined = ",".join(str(i) for i in ids)
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Yes, delete", callback_data=f"dqy:{joined}"),
+        InlineKeyboardButton(text="↩️ Cancel", callback_data="dqn")]])
+
+
+async def show_delete_list(m: Message):
+    rows = db.q("SELECT * FROM questions WHERE status != 'open' ORDER BY qdate DESC LIMIT 30")
+    if not rows:
+        return await m.answer("📋 There are no questions to delete.", reply_markup=admin_menu())
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text=f"🗑 #{qnum(r)} · {r['qdate']} · {r['status']}" + (f" · {_attempt_count(r['id'])} att." if _attempt_count(r["id"]) else ""),
+        callback_data=f"dq:{r['id']}")] for r in rows])
+    await m.answer("🗑 <b>Which question do you want to delete?</b>\nTap one (you will be asked to confirm).\n"
+                   "<i>An open question must be closed first: /close_now</i>", reply_markup=kb)
+
+
+@admin.message(F.text == BTN_ADMIN_DEL)
+async def a_del_button(m: Message):
+    await show_delete_list(m)
+
+
 @admin.message(Command("del"))
 async def a_del(m: Message, command: CommandObject):
-    n = arg_id(command)
-    qr = q_by_num(n) if n else None
+    toks = (command.args or "").split()
+    if not toks:
+        return await show_delete_list(m)
+    nums = [parse_num(t) for t in toks]
+    if None in nums:
+        return await m.answer("Format: /del 3   or   /del 3 4 5")
+    rows, bad = [], []
+    for n in dict.fromkeys(nums):
+        qr = q_by_num(n)
+        (rows if qr else bad).append(qr or n)
+    if bad:
+        return await m.answer("❌ Not found: " + ", ".join(f"#{n}" for n in bad))
+    if any(r["status"] == "open" for r in rows):
+        return await m.answer("❌ A question is open right now. Close it first with /close_now, then delete it.")
+    if len(rows) > 10:
+        return await m.answer("❌ At most 10 questions at once.")
+    await m.answer(_del_confirm_text(rows), reply_markup=_del_confirm_kb([r["id"] for r in rows]))
+
+
+@admin.callback_query(F.data.startswith("dq:"))
+async def cb_del_pick(c: CallbackQuery):
+    qr = db.one("SELECT * FROM questions WHERE id=?", (int(c.data.split(":")[1]),))
     if not qr:
-        return await m.answer("Format: /del 3")
-    if db.one("SELECT 1 FROM attempts WHERE question_id=?", (qr["id"],)):
-        return await m.answer("❌ Cannot delete: this question already has attempts.")
-    db.run("DELETE FROM questions WHERE id=?", (qr["id"],))
-    await m.answer(f"🗑 Question #{n} deleted. The numbers after it have shifted down automatically.", reply_markup=admin_menu())
+        return await c.answer("Already deleted.", show_alert=True)
+    if qr["status"] == "open":
+        return await c.answer("This question is open. Close it first: /close_now", show_alert=True)
+    await c.answer()
+    await c.message.answer(_del_confirm_text([qr]), reply_markup=_del_confirm_kb([qr["id"]]))
+
+
+@admin.callback_query(F.data == "dqn")
+async def cb_del_cancel(c: CallbackQuery):
+    await c.answer("Cancelled")
+    try:
+        await c.message.edit_text("↩️ Cancelled. Nothing was deleted.")
+    except TelegramBadRequest:
+        pass
+
+
+@admin.callback_query(F.data.startswith("dqy:"))
+async def cb_del_confirm(c: CallbackQuery):
+    done, skipped = [], []
+    rows = [db.one("SELECT * FROM questions WHERE id=?", (int(x),)) for x in c.data.split(":")[1].split(",") if x.isdigit()]
+    rows = [r for r in rows if r]
+    nums = {r["id"]: qnum(r) for r in rows}          # numbers BEFORE anything is deleted
+    for qr in rows:
+        if qr["status"] == "open":
+            skipped.append(nums[qr["id"]])
+            continue
+        db.run("DELETE FROM attempts WHERE question_id=?", (qr["id"],))
+        db.run("DELETE FROM questions WHERE id=?", (qr["id"],))
+        done.append(nums[qr["id"]])
+    await c.answer("Done")
+    text = ("🗑 Deleted: " + ", ".join(f"#{n}" for n in done) + ". The numbers after them have shifted down automatically."
+            if done else "Nothing was deleted.")
+    if skipped:
+        text += "\n⚠️ Skipped (open now): " + ", ".join(f"#{n}" for n in skipped) + " — close it with /close_now first."
+    try:
+        await c.message.edit_text(text)
+    except TelegramBadRequest:
+        await c.message.answer(text)
 
 
 @admin.message(Command("testnoi"))
