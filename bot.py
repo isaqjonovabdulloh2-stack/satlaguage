@@ -107,13 +107,17 @@ def admin_menu():
     )
 
 
+REFERRAL_NOTICE = ("🎁 <b>Invite &amp; get into the final!</b>\n"
+                   "Invite your friends with your personal link (/invite). The 5 people who invite the most friends "
+                   "will be added to the final exam, together with the Monthly TOP-20.")
+
 RULES = """📜 <b>Competition Rules</b>
 
 1. Participation is free. Each person may compete with only one Telegram account. If a second account is detected, both accounts will be disqualified.
 2. You must subscribe to {channel} to participate.
 3. Each question allows one attempt. {attempt_rule}
 4. Sharing questions or answers, as well as using AI or help from another person, is prohibited. Suspicious results will be reviewed.
-5. Monthly TOP-20 players will be invited to the final. Identity verification with an ID document is required at the final.
+5. Monthly TOP-20 players will be invited to the final. In addition, the 5 users who invite the most friends with their personal invite link will also be added to the final exam. Identity verification with an ID document is required at the final.
 6. The winner is determined by the final mock score. The organizer's decision is final.
 7. The organizer may change the rules only before a new season begins.
 
@@ -268,20 +272,38 @@ async def subscribed(uid):
         return False
 
 
-def ranking(d_from, d_to, limit=None):
+def ranking(d_from, d_to, limit=None, adj_month=None):
+    """adj_month="YYYY-MM": also add the admin point adjustments (deductions) of that month."""
     excluded = tuple(set(cfg.admins) | {BACKUP_ADMIN_ID})
     placeholders = ','.join(['?'] * len(excluded)) if excluded else '0'
-    sql = f"""SELECT u.tg_id, u.full_name, u.username, SUM(a.points) pts, SUM(a.correct) cor, SUM(a.time_spent) tm
-             FROM attempts a JOIN users u ON u.tg_id=a.user_id JOIN questions qq ON qq.id=a.question_id
-             WHERE a.finished_at IS NOT NULL AND a.answer IS NOT NULL AND qq.qdate BETWEEN ? AND ? AND u.banned=0
-               AND u.tg_id NOT IN ({placeholders})
-               AND LOWER(COALESCE(u.full_name, '')) NOT LIKE '%admin%abu%'
-               AND LOWER(COALESCE(u.username, '')) NOT LIKE '%admin%abu%'
-               AND LOWER(COALESCE(u.full_name, '')) NOT LIKE '%abu%admin%'
-             GROUP BY u.tg_id ORDER BY pts DESC, cor DESC, tm ASC"""
-    params = (d_from, d_to, *excluded) if excluded else (d_from, d_to)
+    adj = ("COALESCE((SELECT SUM(j.delta) FROM adjustments j WHERE j.user_id=u.tg_id AND j.month=?), 0)"
+           if adj_month else "0")
+    sql = f"""SELECT u.tg_id, u.full_name, u.username, SUM(a.points) + {adj} pts, SUM(a.correct) cor, SUM(a.time_spent) tm
+              FROM attempts a JOIN users u ON u.tg_id=a.user_id JOIN questions qq ON qq.id=a.question_id
+              WHERE a.finished_at IS NOT NULL AND a.answer IS NOT NULL AND qq.qdate BETWEEN ? AND ? AND u.banned=0
+              AND u.tg_id NOT IN ({placeholders})
+              AND LOWER(COALESCE(u.full_name, '')) NOT LIKE '%admin%abu%'
+              AND LOWER(COALESCE(u.username, '')) NOT LIKE '%admin%abu%'
+              AND LOWER(COALESCE(u.full_name, '')) NOT LIKE '%abu%admin%'
+              GROUP BY u.tg_id ORDER BY pts DESC, cor DESC, tm ASC"""
+    params = ((adj_month,) if adj_month else ()) + (d_from, d_to) + (excluded if excluded else ())
     rows = db.q(sql, params)
     return rows[:limit] if limit else rows
+
+
+def monthly_ranking(prefix, limit=None):
+    """Monthly ranking = attempt points + admin adjustments."""
+    return ranking(*month_bounds(prefix), limit=limit, adj_month=prefix)
+
+
+def top_referrers(limit=5):
+    """Users who invited the most (banned invitees and admins are not counted)."""
+    excluded = tuple(set(cfg.admins) | {BACKUP_ADMIN_ID})
+    ph = ",".join("?" * len(excluded)) if excluded else "0"
+    return db.q(f"""SELECT r.tg_id, r.full_name, r.username, COUNT(*) c
+                    FROM users u JOIN users r ON r.tg_id=u.referrer_id
+                    WHERE u.banned=0 AND r.banned=0 AND r.tg_id NOT IN ({ph})
+                    GROUP BY r.tg_id ORDER BY c DESC, MIN(u.created_at) ASC LIMIT ?""", (*excluded, limit))
 
 
 def daily_top(qid, n=3):
@@ -477,6 +499,7 @@ def welcome():
     return (f"🏆 <b>SAT 800 League</b>\n\nOne challenging SAT Math question every day at {cfg.open_time} (Tashkent time), closing at {cfg.close_time}. TOP-20 take a hard mock at the end of the month.\n\n"
             "/today — today's question\n/me — my stats\n/top — monthly TOP-20\n/week — weekly TOP-10\n"
             "/invite — invite link\n/rules — rules\n/name — change name\n\n"
+            f"{REFERRAL_NOTICE}\n\n"
             f"Subscribe to {cfg.channel} to participate: {channel_link()}")
 
 
@@ -553,7 +576,8 @@ async def need_user(m: Message):
 async def cmd_today(m: Message):
     if not await need_user(m):
         return
-    qr = db.one("SELECT * FROM questions WHERE status='open' ORDER BY qdate DESC LIMIT 1")
+    # only a question whose date is TODAY (an opened future/old question, e.g. via /post_now, must not show up here)
+    qr = db.one("SELECT * FROM questions WHERE status='open' AND qdate=? LIMIT 1", (today(),))
     if not qr:
         nq = db.one("SELECT * FROM questions WHERE status='queued' AND qdate>=? ORDER BY qdate LIMIT 1", (today(),))
         return await m.answer(f"No open question right now. The next question opens at {q_open(nq) if nq else cfg.open_time}.")
@@ -639,7 +663,7 @@ async def cmd_me(m: Message):
         return
     uid = m.from_user.id
     prefix = now().strftime("%Y-%m")
-    rows = ranking(*month_bounds(prefix))
+    rows = monthly_ranking(prefix)
     pts, rank = 0, "—"
     for i, r in enumerate(rows, 1):
         if r["tg_id"] == uid:
@@ -659,7 +683,7 @@ async def cmd_me(m: Message):
 async def cmd_top(m: Message):
     if not await need_user(m):
         return
-    rows = ranking(*month_bounds(now().strftime("%Y-%m")))
+    rows = monthly_ranking(now().strftime("%Y-%m"))
     if not rows:
         return await m.answer("Leaderboard is empty.")
     text = "🏆 <b>Monthly TOP-20</b>\n\n" + top_lines(rows[:20])
@@ -684,7 +708,7 @@ async def cmd_invite(m: Message):
     if not await need_user(m):
         return
     link = await create_start_link(bot, f"ref_{m.from_user.id}")
-    await m.answer(f"🔗 Your personal invite link:\n{link}\n\nPrize at the end of the month for the most referrals! "
+    await m.answer(f"🔗 Your personal invite link:\n{link}\n\nThe 5 people who invite the most friends will be added to the final exam, together with the Monthly TOP-20! "
                    "(Referrals do not add points.)")
 
 
@@ -710,16 +734,20 @@ Questions are numbered #1, #2, #3 … in date order — use that number everywhe
 • <code>/close_now</code> — Close currently open questions
 
 📊 <b>Stats & Users:</b>
-• <b>🏆 Monthly TOP-20 (admin)</b> / <code>/admintop [YYYY-MM]</code> — TOP-20 with @username or chat link, plus a button to reset their points to 0
+• <b>🏆 Monthly TOP-20 (admin)</b> / <code>/admintop [YYYY-MM]</code> — TOP-20 with @username or chat link, with ➖ number buttons to deduct points from one user, plus a button to reset their points to 0
 • <code>/stats</code> — Bot statistics & user counts
 • <code>/export [YYYY-MM]</code> — Export monthly ranking as CSV
-• <code>/referrals</code> — Top referrers leaderboard
+• <code>/referrals</code> — Top referrers (top 5 = added to the final exam)
 • <code>/ban ID</code> / <code>/unban ID</code> — Ban or unban a user
 
 📢 <b>Broadcast & Backup:</b>
 • <code>/broadcast text</code> — Send broadcast message to all users
 • <code>/backup</code> — Back up database
 • <code>/restore</code> — Restore database (from attached file)"""
+
+
+class AdjustStates(StatesGroup):
+    amount = State()
 
 
 class AddQuestionStates(StatesGroup):
@@ -1325,7 +1353,7 @@ async def a_stats(m: Message):
 @admin.message(Command("export"))
 async def a_export(m: Message, command: CommandObject):
     prefix = (command.args or now().strftime("%Y-%m")).strip()
-    rows = ranking(*month_bounds(prefix))
+    rows = monthly_ranking(prefix)
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["place", "tg_id", "name", "username", "points", "correct", "total_time_sec"])
@@ -1349,14 +1377,65 @@ def admin_top_text(prefix, rows):
     return f"🏆 <b>Monthly TOP-20 ({prefix})</b>\n\n" + "\n".join(lines)
 
 
+def admin_top_markup(prefix, rows):
+    """Numbered buttons 1..N (same numbers as in the list) to deduct points from one user + the reset-all button."""
+    btns = [InlineKeyboardButton(text=f"➖ {i}", callback_data=f"adjpick:{prefix}:{r['tg_id']}")
+            for i, r in enumerate(rows, 1)]
+    kb = [btns[i:i + 5] for i in range(0, len(btns), 5)]
+    kb.append([InlineKeyboardButton(text="♻️ Reset points of these TOP-20 to 0", callback_data=f"t20ask:{prefix}")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
 async def send_admin_top(m: Message, prefix=None):
     prefix = prefix or now().strftime("%Y-%m")
-    rows = ranking(*month_bounds(prefix), limit=20)
+    rows = monthly_ranking(prefix, limit=20)
     if not rows:
         return await m.answer("Leaderboard is empty.", reply_markup=admin_menu())
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-        text="♻️ Reset points of these TOP-20 to 0", callback_data=f"t20ask:{prefix}")]])
-    await m.answer(admin_top_text(prefix, rows), reply_markup=kb)
+    await m.answer(admin_top_text(prefix, rows) + "\n\n➖ <i>Press a number to deduct points from that user.</i>",
+                   reply_markup=admin_top_markup(prefix, rows))
+
+
+@admin.callback_query(F.data.startswith("adjpick:"))
+async def cb_adj_pick(c: CallbackQuery, state: FSMContext):
+    _, prefix, uid = c.data.split(":")
+    u = db.one("SELECT full_name FROM users WHERE tg_id=?", (int(uid),))
+    if not u:
+        return await c.answer("User not found.", show_alert=True)
+    await state.clear()
+    await state.set_state(AdjustStates.amount)
+    await state.update_data(uid=int(uid), prefix=prefix)
+    await c.answer()
+    await c.message.answer(
+        f"➖ <b>Deduct points from {esc(u['full_name'])}</b> ({prefix})\n\n"
+        "Send the number of points to deduct, e.g. <code>50</code>.\n"
+        "To give points back, send e.g. <code>+20</code>.\n"
+        "Send ❌ Cancel to stop.",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="❌ Cancel")]], resize_keyboard=True))
+
+
+@admin.message(AdjustStates.amount, F.text)
+async def a_adj_amount(m: Message, state: FSMContext):
+    t = m.text.strip()
+    if t in {"❌ Cancel", "❌ Bekor qilish", "/cancel"}:
+        await state.clear()
+        return await m.answer("❌ Cancelled. Nothing was changed.", reply_markup=admin_menu())
+    mt = re.fullmatch(r"([+-]?)\s*(\d{1,6})", t)
+    if not mt or int(mt.group(2)) == 0:
+        return await m.answer("Please send a positive whole number, e.g. <code>50</code> (or <code>+20</code> to give back).")
+    delta = int(mt.group(2)) if mt.group(1) == "+" else -int(mt.group(2))
+    data = await state.get_data()
+    uid, prefix = data["uid"], data["prefix"]
+    await state.clear()
+    u = db.one("SELECT full_name FROM users WHERE tg_id=?", (uid,))
+    db.run("INSERT INTO adjustments(user_id, month, delta, admin_id, created_at) VALUES(?,?,?,?,?)",
+           (uid, prefix, delta, m.from_user.id, time.time()))
+    rows = monthly_ranking(prefix)
+    place, total = next(((i, r["pts"]) for i, r in enumerate(rows, 1) if r["tg_id"] == uid), ("—", "—"))
+    verb = "deducted from" if delta < 0 else "added to"
+    await m.answer(f"✅ <b>{abs(delta)}</b> pts {verb} <b>{esc(u['full_name'])}</b>.\n"
+                   f"Now: <b>{total}</b> pts, place <b>{place}</b> ({prefix}).", reply_markup=admin_menu())
+    await send_admin_top(m, prefix)
+    await auto_backup(force=True)
 
 
 @admin.message(F.text == BTN_ADMIN_TOP)
@@ -1375,7 +1454,7 @@ async def a_top_cmd(m: Message, command: CommandObject):
 @admin.callback_query(F.data.startswith("t20ask:"))
 async def cb_t20_ask(c: CallbackQuery):
     prefix = c.data.split(":", 1)[1]
-    rows = ranking(*month_bounds(prefix), limit=20)
+    rows = monthly_ranking(prefix, limit=20)
     if not rows:
         return await c.answer("Leaderboard is empty.", show_alert=True)
     db.set_kv("t20snap", json.dumps({"month": prefix, "ids": [r["tg_id"] for r in rows]}))
@@ -1416,6 +1495,7 @@ async def cb_t20_yes(c: CallbackQuery):
     cur = db.run(f"""UPDATE attempts SET points=0, base=0, speed=0, streak_bonus=0
                      WHERE points != 0 AND user_id IN ({ph})
                        AND question_id IN (SELECT id FROM questions WHERE qdate BETWEEN ? AND ?)""", (*ids, lo, hi))
+    db.run(f"DELETE FROM adjustments WHERE month=? AND user_id IN ({ph})", (prefix, *ids))
     db.set_kv("t20snap", "")
     await auto_backup(force=True)                     # copy AFTER the reset
     text = (f"♻️ Done. Points set to 0 for {len(ids)} users ({prefix}); {cur.rowcount} attempt(s) changed.\n"
@@ -1428,10 +1508,13 @@ async def cb_t20_yes(c: CallbackQuery):
 
 @admin.message(Command("referrals"))
 async def a_referrals(m: Message):
-    rows = db.q("""SELECT r.full_name, COUNT(*) c FROM users u JOIN users r ON r.tg_id=u.referrer_id
-                   GROUP BY r.tg_id ORDER BY c DESC LIMIT 20""")
-    await m.answer("🔗 <b>Top Referrers</b>\n" + (
-        "\n".join(f"{i}. {esc(r['full_name'])} — {r['c']}" for i, r in enumerate(rows, 1)) or "None yet"))
+    rows = top_referrers(20)
+    lines = []
+    for i, r in enumerate(rows, 1):
+        star = "⭐ " if i <= 5 else ""
+        lines.append(f"{star}{i}. {esc(r['full_name'])} — {r['c']}  ·  {_contact(r)} · <code>{r['tg_id']}</code>")
+    await m.answer("🔗 <b>Top Referrers</b> (⭐ = top 5, added to the final exam)\n"
+                   + ("\n".join(lines) or "None yet"))
 
 
 @admin.message(F.text == BTN_ADMIN_BROADCAST)
@@ -1527,7 +1610,8 @@ def _sig():
                "(SELECT COUNT(*) FROM attempts) a, (SELECT COALESCE(SUM(banned),0) FROM users) b, "
                "(SELECT COALESCE(MAX(finished_at),0) FROM attempts) f, "
                "(SELECT COUNT(*) FROM questions WHERE status!='queued') s, "
-               "(SELECT COALESCE(SUM(points),0) FROM attempts) p")
+               "(SELECT COALESCE(SUM(points),0) FROM attempts) p, "
+               "(SELECT COALESCE(SUM(delta),0) + COUNT(*) FROM adjustments) j")
     return tuple(r)
 
 
