@@ -11,9 +11,10 @@ import sqlite3
 import tempfile
 import time
 from datetime import date, datetime, timedelta
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatMemberStatus, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
@@ -51,11 +52,12 @@ BTN_TODAY = "📝 Today's question"
 BTN_ME = "👤 My stats"
 BTN_TOP = "🏆 Monthly TOP-20"
 BTN_WEEK = "📅 Weekly TOP-10"
-BTN_INVITE = "🔗 Invite"
+BTN_INVITE = "👥 Invite Friends"
+BTN_INVITE_OLD = "🔗 Invite"   # old keyboards that users still have
 BTN_RULES = "📜 Rules"
 BTN_NAME = "✏️ Change name"
 BTN_APP = "📱 Mini App"
-MENU_TEXTS = {BTN_TODAY, BTN_ME, BTN_TOP, BTN_WEEK, BTN_INVITE, BTN_RULES, BTN_NAME, BTN_APP}
+MENU_TEXTS = {BTN_TODAY, BTN_ME, BTN_TOP, BTN_WEEK, BTN_INVITE, BTN_INVITE_OLD, BTN_RULES, BTN_NAME, BTN_APP}
 
 # ---- bottom menu for admins ----
 BTN_ADMIN_ADD = "➕ Add Question"
@@ -65,13 +67,14 @@ BTN_ADMIN_BROADCAST = "📣 Broadcast"
 BTN_ADMIN_BACKUP = "💾 Backup"
 BTN_ADMIN_DEL = "🗑 Delete Question"
 BTN_ADMIN_TOP = "🏆 Monthly TOP-20 (admin)"
+BTN_ADMIN_REF = "👥 TOP-5 Inviters (admin)"
 BTN_ADMIN_TO_USER = "👤 User Mode"
 BTN_ADMIN_HELP = "🛠 Help / Commands"
 BTN_USER_TO_ADMIN = "⚙️ Admin Panel"
 
 ADMIN_MENU_TEXTS = {
     BTN_ADMIN_ADD, BTN_ADMIN_QUEUE, BTN_ADMIN_STATS,
-    BTN_ADMIN_BROADCAST, BTN_ADMIN_BACKUP, BTN_ADMIN_TO_USER, BTN_ADMIN_DEL, BTN_ADMIN_TOP,
+    BTN_ADMIN_BROADCAST, BTN_ADMIN_BACKUP, BTN_ADMIN_TO_USER, BTN_ADMIN_DEL, BTN_ADMIN_TOP, BTN_ADMIN_REF,
     BTN_ADMIN_HELP, BTN_USER_TO_ADMIN, "❌ Cancel", "❌ Bekor qilish"
 }
 
@@ -99,6 +102,7 @@ def admin_menu():
             [KeyboardButton(text=BTN_ADMIN_ADD)],
             [KeyboardButton(text=BTN_ADMIN_QUEUE), KeyboardButton(text=BTN_ADMIN_DEL)],
             [KeyboardButton(text=BTN_ADMIN_STATS), KeyboardButton(text=BTN_ADMIN_TOP)],
+            [KeyboardButton(text=BTN_ADMIN_REF)],
             [KeyboardButton(text=BTN_ADMIN_BROADCAST), KeyboardButton(text=BTN_ADMIN_BACKUP)],
             [KeyboardButton(text=BTN_ADMIN_TO_USER), KeyboardButton(text=BTN_ADMIN_HELP)],
         ],
@@ -108,16 +112,16 @@ def admin_menu():
 
 
 REFERRAL_NOTICE = ("🎁 <b>Invite &amp; get into the final!</b>\n"
-                   "Invite your friends with your personal link (/invite). The 5 people who invite the most friends "
-                   "will be added to the final exam, together with the Monthly TOP-20.")
+                   "We take the players who made the TOP-20 in the latest mock test, plus the TOP-5 people "
+                   "who invite the most friends with their personal link (/invite).")
 
 RULES = """📜 <b>Competition Rules</b>
 
 1. Participation is free. Each person may compete with only one Telegram account. If a second account is detected, both accounts will be disqualified.
-2. You must subscribe to {channel} to participate.
+2. You must subscribe to the main channel {channel} to use the bot and participate.
 3. Each question allows one attempt. {attempt_rule}
 4. Sharing questions or answers, as well as using AI or help from another person, is prohibited. Suspicious results will be reviewed.
-5. Monthly TOP-20 players will be invited to the final. In addition, the 5 users who invite the most friends with their personal invite link will also be added to the final exam. Identity verification with an ID document is required at the final.
+5. The players who made the TOP-20 in the latest mock test, plus the 5 users who invite the most friends with their personal invite link, are selected for the final. A friend counts as invited only after they subscribe to the main channel and register with their full name. Identity verification with an ID document is required at the final.
 6. The winner is determined by the final mock score. The organizer's decision is final.
 7. The organizer may change the rules only before a new season begins.
 
@@ -213,6 +217,24 @@ def channel_link():
     return f"https://t.me/{cfg.channel.lstrip('@')}"
 
 
+def channel_html():
+    """Clickable name of the main channel."""
+    return f'<a href="{channel_link()}">{esc(cfg.channel_title)}</a>'
+
+
+def sub_markup():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Subscribe to the channel", url=channel_link())],
+        [InlineKeyboardButton(text="✅ I've subscribed", callback_data="chk_sub")],
+    ])
+
+
+def sub_text():
+    return ("📢 <b>Subscription required</b>\n\n"
+            f"To use this bot, please subscribe to our main channel {channel_html()} ({esc(cfg.channel)}).\n"
+            "After subscribing, press <b>“✅ I've subscribed”</b> below.")
+
+
 def accepted(qr):
     return [a.strip() for a in qr["answers"].split(";") if a.strip()]
 
@@ -306,6 +328,19 @@ def top_referrers(limit=5):
                     GROUP BY r.tg_id ORDER BY c DESC, MIN(u.created_at) ASC LIMIT ?""", (*excluded, limit))
 
 
+def referrers_block(limit=5):
+    """Public list: only the TOP-5 inviters (names + counts)."""
+    rows = top_referrers(limit)
+    head = "🏅 <b>TOP-5 Inviters</b>\n"
+    if not rows:
+        return head + "No invites yet — be the first!"
+    out = []
+    for i, r in enumerate(rows, 1):
+        mark = MEDALS[i - 1] if i <= 3 else f"{i}."
+        out.append(f"{mark} {esc(r['full_name'])} — {r['c']} invited")
+    return head + "\n".join(out)
+
+
 def daily_top(qid, n=3):
     return db.q("""SELECT u.full_name, a.points, a.time_spent FROM attempts a JOIN users u ON u.tg_id=a.user_id
                    WHERE a.question_id=? AND a.finished_at IS NOT NULL AND a.correct=1
@@ -361,8 +396,8 @@ async def deliver_question(uid, qr, auto=False):
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="▶️ Start", callback_data=f"start:{qr['id']}")]])
     if not await subscribed(uid):
-        await bot.send_message(uid, f"🔥 <b>Question #{qnum(qr)} is open</b>, but you must subscribe to {cfg.channel} first: "
-                                    f"{channel_link()}\nThen press \"Start\".", reply_markup=kb)
+        await bot.send_message(uid, f"🔥 <b>Question #{qnum(qr)} is open</b>, but you must subscribe to {channel_html()} first.\n"
+                                    "Then press \"Start\".", reply_markup=kb)
         return False
     att = db.one("SELECT * FROM attempts WHERE question_id=? AND user_id=?", (qr["id"], uid))
     if att and att["finished_at"]:
@@ -498,23 +533,81 @@ class Rename(StatesGroup):
 def welcome():
     return (f"🏆 <b>SAT 800 League</b>\n\nOne challenging SAT Math question every day at {cfg.open_time} (Tashkent time), closing at {cfg.close_time}. TOP-20 take a hard mock at the end of the month.\n\n"
             "/today — today's question\n/me — my stats\n/top — monthly TOP-20\n/week — weekly TOP-10\n"
-            "/invite — invite link\n/rules — rules\n/name — change name\n\n"
+            "/invite — invite friends\n/rules — rules\n/name — change name\n\n"
             f"{REFERRAL_NOTICE}\n\n"
-            f"Subscribe to {cfg.channel} to participate: {channel_link()}")
+            f"Main channel: {channel_html()}")
+
+
+NAME_PROMPT = ("✍️ Please enter your <b>full name in English</b> (first name and last name) to register.\n"
+               "Example: <code>Abdulloh Isaqjonov</code>")
+NAME_ERROR = ("❌ Please write your full name in English letters: first name and last name, "
+              "for example <code>Abdulloh Isaqjonov</code>.")
+
+
+class SubGate(BaseMiddleware):
+    """The bot works only for people who are subscribed to the main channel."""
+
+    async def __call__(self, handler, event, data):
+        u = event.from_user
+        if u is None or u.id in cfg.admins:
+            return await handler(event, data)
+        if isinstance(event, Message):
+            if (event.text or "").startswith("/start"):
+                return await handler(event, data)
+        else:
+            if (event.data or "") == "chk_sub" or (event.data or "").startswith("ans:"):
+                return await handler(event, data)
+        if await subscribed(u.id):
+            row = db.one("SELECT username FROM users WHERE tg_id=?", (u.id,))
+            if row and (row["username"] or None) != (u.username or None):
+                db.run("UPDATE users SET username=? WHERE tg_id=?", (u.username, u.id))
+            return await handler(event, data)
+        if isinstance(event, CallbackQuery):
+            await event.answer("Please subscribe to the main channel first.", show_alert=True)
+            return await event.message.answer(sub_text(), reply_markup=sub_markup(), disable_web_page_preview=True)
+        return await event.answer(sub_text(), reply_markup=sub_markup(), disable_web_page_preview=True)
+
+
+user.message.middleware(SubGate())
+user.callback_query.middleware(SubGate())
+
+
+async def after_subscribed(msg: Message, state: FSMContext, uid, u):
+    """Subscription confirmed: existing users get the menu, new users are asked for their full name."""
+    if u:
+        return await msg.answer("Welcome back! 👋\n\n" + welcome(), reply_markup=main_menu(is_admin=False),
+                                disable_web_page_preview=True)
+    await state.set_state(Reg.name)
+    await msg.answer("✅ Subscription confirmed. Welcome!\n\n" + NAME_PROMPT)
 
 
 @user.message(Command("start"))
 async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
     await state.clear()
-    u = db.one("SELECT * FROM users WHERE tg_id=?", (m.from_user.id,))
-    if u:
-        return await m.answer("Welcome back! 👋\n\n" + welcome(), reply_markup=main_menu(is_admin=False))
-    ref = None
-    if command.args and command.args.startswith("ref_") and command.args[4:].isdigit():
-        ref = int(command.args[4:])
-    await state.update_data(ref=ref)
-    await state.set_state(Reg.name)
-    await m.answer("Welcome! Please enter your <b>full name</b> to register:")
+    uid = m.from_user.id
+    u = db.one("SELECT * FROM users WHERE tg_id=?", (uid,))
+    if not u and command.args and command.args.startswith("ref_") and command.args[4:].isdigit():
+        if not db.get_kv(f"pref:{uid}"):          # the first invite link wins
+            db.set_kv(f"pref:{uid}", command.args[4:])
+    if not await subscribed(uid):
+        return await m.answer(sub_text(), reply_markup=sub_markup(), disable_web_page_preview=True)
+    await after_subscribed(m, state, uid, u)
+
+
+@user.callback_query(F.data == "chk_sub")
+async def cb_chk_sub(c: CallbackQuery, state: FSMContext):
+    uid = c.from_user.id
+    if not await subscribed(uid):
+        return await c.answer("You have not subscribed yet. Please subscribe and press the button again.", show_alert=True)
+    await c.answer("✅ Subscription confirmed")
+    try:
+        await c.message.delete()
+    except TelegramBadRequest:
+        pass
+    u = db.one("SELECT * FROM users WHERE tg_id=?", (uid,))
+    if not u and await state.get_state() == Reg.name.state:
+        return await c.message.answer(NAME_PROMPT)
+    await after_subscribed(c.message, state, uid, u)
 
 
 @user.message(Command("name"))
@@ -523,7 +616,7 @@ async def cmd_name(m: Message, state: FSMContext):
     if not db.one("SELECT 1 FROM users WHERE tg_id=?", (m.from_user.id,)):
         return await m.answer("Please press /start first.")
     await state.set_state(Rename.name)
-    await m.answer("Enter your new full name:")
+    await m.answer("Enter your new full name in English (first name and last name):")
 
 
 @user.message(Command("rules"))
@@ -531,31 +624,51 @@ async def cmd_name(m: Message, state: FSMContext):
 async def cmd_rules(m: Message):
     attempt_rule = ("The timer starts the moment the question is sent to you and cannot be paused."
                     if cfg.auto_start else 'Once you press "Start", the timer cannot be paused.')
-    await m.answer(RULES.format(channel=cfg.channel, attempt_rule=attempt_rule))
+    await m.answer(RULES.format(channel=channel_html(), attempt_rule=attempt_rule), disable_web_page_preview=True)
+
+
+_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z'’ʻʼ.\-]*(?: [A-Za-z][A-Za-z'’ʻʼ.\-]*)+$")
 
 
 def valid_name(t):
-    return t and 3 <= len(t.strip()) <= 60 and not t.startswith("/") and t not in (MENU_TEXTS | ADMIN_MENU_TEXTS)
+    """Full name in English letters: at least two words (first + last name)."""
+    if not t:
+        return False
+    t = " ".join(t.split())
+    return (5 <= len(t) <= 60 and not t.startswith("/") and t not in (MENU_TEXTS | ADMIN_MENU_TEXTS)
+            and bool(_NAME_RE.match(t)))
 
 
 @user.message(Reg.name, F.text)
 async def reg_name(m: Message, state: FSMContext):
     if not valid_name(m.text):
-        return await m.answer("Please enter your full name (3–60 characters).")
-    ref = (await state.get_data()).get("ref")
-    if ref == m.from_user.id or not db.one("SELECT 1 FROM users WHERE tg_id=?", (ref,)):
+        return await m.answer(NAME_ERROR)
+    uid = m.from_user.id
+    name = " ".join(m.text.split())
+    # the referral is credited only now: after the subscription check AND a full-name registration (not on /start)
+    raw = db.get_kv(f"pref:{uid}")
+    ref = int(raw) if raw and raw.isdigit() else None
+    if ref == uid or (ref and not db.one("SELECT 1 FROM users WHERE tg_id=?", (ref,))):
         ref = None
-    db.run("INSERT OR IGNORE INTO users(tg_id, full_name, username, referrer_id, created_at) VALUES(?,?,?,?,?)",
-           (m.from_user.id, m.text.strip(), m.from_user.username, ref, time.time()))
+    cur = db.run("INSERT OR IGNORE INTO users(tg_id, full_name, username, referrer_id, created_at) VALUES(?,?,?,?,?)",
+                 (uid, name, m.from_user.username, ref, time.time()))
+    db.set_kv(f"pref:{uid}", "")
     await state.clear()
-    await m.answer("✅ You are registered!\n\n" + welcome(), reply_markup=main_menu(is_admin=False))
+    await m.answer("✅ You are registered!\n\n" + welcome(), reply_markup=main_menu(is_admin=False),
+                   disable_web_page_preview=True)
+    if ref and cur.rowcount:
+        total = db.one("SELECT COUNT(*) c FROM users WHERE referrer_id=?", (ref,))["c"]
+        try:
+            await bot.send_message(ref, f"🎉 <b>{esc(name)}</b> joined with your invite link! Your invites: <b>{total}</b>")
+        except Exception:
+            pass
 
 
 @user.message(Rename.name, F.text)
 async def rename(m: Message, state: FSMContext):
     if not valid_name(m.text):
-        return await m.answer("Please enter your full name (3–60 characters).")
-    db.run("UPDATE users SET full_name=? WHERE tg_id=?", (m.text.strip(), m.from_user.id))
+        return await m.answer(NAME_ERROR)
+    db.run("UPDATE users SET full_name=? WHERE tg_id=?", (" ".join(m.text.split()), m.from_user.id))
     await state.clear()
     await m.answer("✅ Name updated.")
 
@@ -606,7 +719,7 @@ async def cb_start(c: CallbackQuery):
         return await c.answer("This question is closed.", show_alert=True)
     if not await subscribed(uid):
         await c.answer("Please subscribe to the channel first.", show_alert=True)
-        return await c.message.answer(f"To open the question, subscribe to {cfg.channel}: {channel_link()}\n"
+        return await c.message.answer(f"To open the question, subscribe to {channel_html()}.\n"
                                       "Once subscribed, press \"Start\" again.")
     att = db.one("SELECT * FROM attempts WHERE question_id=? AND user_id=?", (qid, uid))
     if att and att["finished_at"]:
@@ -685,11 +798,12 @@ async def cmd_top(m: Message):
         return
     rows = monthly_ranking(now().strftime("%Y-%m"))
     if not rows:
-        return await m.answer("Leaderboard is empty.")
+        return await m.answer("Leaderboard is empty.\n\n" + referrers_block(5))
     text = "🏆 <b>Monthly TOP-20</b>\n\n" + top_lines(rows[:20])
     for i, r in enumerate(rows, 1):
         if r["tg_id"] == m.from_user.id and i > 20:
             text += f"\n…\n{i}. You — {r['pts']} pts"
+    text += "\n\n" + referrers_block(5)
     await m.answer(text)
 
 
@@ -703,13 +817,21 @@ async def cmd_week(m: Message):
 
 
 @user.message(Command("invite"))
-@user.message(F.text == BTN_INVITE)
+@user.message(F.text.in_({BTN_INVITE, BTN_INVITE_OLD}))
 async def cmd_invite(m: Message):
     if not await need_user(m):
         return
-    link = await create_start_link(bot, f"ref_{m.from_user.id}")
-    await m.answer(f"🔗 Your personal invite link:\n{link}\n\nThe 5 people who invite the most friends will be added to the final exam, together with the Monthly TOP-20! "
-                   "(Referrals do not add points.)")
+    uid = m.from_user.id
+    link = await create_start_link(bot, f"ref_{uid}")
+    mine = db.one("SELECT COUNT(*) c FROM users WHERE referrer_id=?", (uid,))["c"]
+    share = ("https://t.me/share/url?url=" + quote(link, safe="")
+             + "&text=" + quote("Join SAT 800 League — a daily SAT Math challenge!", safe=""))
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📤 Share with friends", url=share)]])
+    await m.answer(f"👥 <b>Invite Friends</b>\n\n🔗 Your personal invite link:\n{link}\n\n"
+                   f"Friends invited so far: <b>{mine}</b>\n\n"
+                   f"{REFERRAL_NOTICE}\n\n{referrers_block(5)}\n\n"
+                   f"ℹ️ A friend counts only after they subscribe to the main channel and register with their full name. "
+                   "Referrals do not add points.", reply_markup=kb, disable_web_page_preview=True)
 
 
 # -------------------------------------------------------------- admin side
@@ -737,7 +859,7 @@ Questions are numbered #1, #2, #3 … in date order — use that number everywhe
 • <b>🏆 Monthly TOP-20 (admin)</b> / <code>/admintop [YYYY-MM]</code> — TOP-20 with @username or chat link, with ➖ number buttons to deduct points from one user, plus a button to reset their points to 0
 • <code>/stats</code> — Bot statistics & user counts
 • <code>/export [YYYY-MM]</code> — Export monthly ranking as CSV
-• <code>/referrals</code> — Top referrers (top 5 = added to the final exam)
+• <b>👥 TOP-5 Inviters (admin)</b> / <code>/referrals [N]</code> — Top inviters with @username or chat link (top 5 = added to the final exam)
 • <code>/ban ID</code> / <code>/unban ID</code> — Ban or unban a user
 
 📢 <b>Broadcast & Backup:</b>
@@ -1364,9 +1486,44 @@ async def a_export(m: Message, command: CommandObject):
 
 
 def _contact(r):
-    if r["username"]:
-        return f"@{esc(r['username'])}"
-    return f'<a href="tg://user?id={r["tg_id"]}">💬 open chat</a>'
+    """@username if there is one (always opens), otherwise profile links by ID."""
+    un = r["username"]
+    if un:
+        return f'<a href="https://t.me/{esc(un)}">@{esc(un)}</a>'
+    uid = r["tg_id"]
+    return (f'<a href="tg://user?id={uid}">💬 open chat</a> · '
+            f'<a href="tg://openmessage?user_id={uid}">alt link</a>')
+
+
+async def refresh_contacts(rows):
+    """The username saved at registration can be empty or outdated: ask Telegram for the current one."""
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            ch = await bot.get_chat(d["tg_id"])
+            un = ch.username or ((getattr(ch, "active_usernames", None) or [None])[0])
+            if (un or None) != (d.get("username") or None):
+                db.run("UPDATE users SET username=? WHERE tg_id=?", (un, d["tg_id"]))
+            d["username"] = un
+        except Exception:
+            pass
+        out.append(d)
+    return out
+
+
+async def send_chunks(m: Message, text, markup=None):
+    """Telegram allows ~4096 characters per message: split long lists at line breaks."""
+    parts, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > 3800:
+            parts.append(cur)
+            cur = ""
+        cur += line + "\n"
+    parts.append(cur)
+    for i, part in enumerate(parts):
+        await m.answer(part.rstrip(), reply_markup=markup if i == len(parts) - 1 else None,
+                       disable_web_page_preview=True)
 
 
 def admin_top_text(prefix, rows):
@@ -1391,8 +1548,11 @@ async def send_admin_top(m: Message, prefix=None):
     rows = monthly_ranking(prefix, limit=20)
     if not rows:
         return await m.answer("Leaderboard is empty.", reply_markup=admin_menu())
-    await m.answer(admin_top_text(prefix, rows) + "\n\n➖ <i>Press a number to deduct points from that user.</i>",
-                   reply_markup=admin_top_markup(prefix, rows))
+    rows = await refresh_contacts(rows)
+    text = (admin_top_text(prefix, rows)
+            + "\n\n💡 <i>If a chat link does not open, copy the ID and search it in Telegram.</i>"
+            + "\n➖ <i>Press a number to deduct points from that user.</i>")
+    await send_chunks(m, text, admin_top_markup(prefix, rows))
 
 
 @admin.callback_query(F.data.startswith("adjpick:"))
@@ -1507,14 +1667,18 @@ async def cb_t20_yes(c: CallbackQuery):
 
 
 @admin.message(Command("referrals"))
-async def a_referrals(m: Message):
-    rows = top_referrers(20)
+@admin.message(F.text == BTN_ADMIN_REF)
+async def a_referrals(m: Message, command: CommandObject = None):
+    arg = (command.args or "").strip() if command else ""
+    n = int(arg) if arg.isdigit() and 0 < int(arg) <= 50 else (5 if m.text == BTN_ADMIN_REF else 20)
+    rows = await refresh_contacts(top_referrers(n))
     lines = []
     for i, r in enumerate(rows, 1):
+        mark = MEDALS[i - 1] if i <= 3 else f"{i}."
         star = "⭐ " if i <= 5 else ""
-        lines.append(f"{star}{i}. {esc(r['full_name'])} — {r['c']}  ·  {_contact(r)} · <code>{r['tg_id']}</code>")
-    await m.answer("🔗 <b>Top Referrers</b> (⭐ = top 5, added to the final exam)\n"
-                   + ("\n".join(lines) or "None yet"))
+        lines.append(f"{star}{mark} <b>{esc(r['full_name'])}</b> — {r['c']} invited\n      {_contact(r)} · <code>{r['tg_id']}</code>")
+    await send_chunks(m, f"👥 <b>TOP-{n} Inviters</b> (⭐ = top 5, added to the final exam)\n\n"
+                      + ("\n".join(lines) or "None yet"), admin_menu())
 
 
 @admin.message(F.text == BTN_ADMIN_BROADCAST)
