@@ -1285,8 +1285,22 @@ async def auto_backup(force=False, final=False):
     return ok
 
 
+def _validate_backup(path):
+    """Refuse files that are not a real league database (so a wrong file can never wipe the live DB)."""
+    src = sqlite3.connect(path)
+    try:
+        names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"users", "questions"} <= names:
+            raise ValueError("this is not a league.db file (tables users/questions not found)")
+        if src.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ValueError("database file is corrupted")
+    finally:
+        src.close()
+
+
 def _restore_from(path):
     global _backup_blocked
+    _validate_backup(path)
     src = sqlite3.connect(path)
     try:
         src.backup(db.conn)
@@ -1333,7 +1347,16 @@ async def auto_restore():
             pass
 
 
-@admin.message(F.document & F.caption.regexp(r"^/restore\b"))
+def _is_db_upload(m: Message) -> bool:
+    d = m.document
+    if not d:
+        return False
+    if (m.caption or "").strip().lower().startswith("/restore"):
+        return True
+    return (d.file_name or "").lower().endswith(".db") and "support" not in (d.file_name or "").lower()
+
+
+@admin.message(F.document & F.func(_is_db_upload))
 async def cmd_restore(m: Message):
     path = os.path.join(tempfile.gettempdir(), "restore.db")
     await bot.download(m.document, destination=path)
@@ -1346,7 +1369,7 @@ async def cmd_restore(m: Message):
         if os.path.exists(path):
             os.remove(path)
     _last_backup.update(sig=_sig(), qsig=_qsig(), ts=time.time())
-    await m.answer("✅ Database restored.", reply_markup=admin_menu())
+    await m.answer("✅ Database restored. (users: %s, questions: %s)" % (db.one("SELECT COUNT(*) c FROM users")["c"], db.one("SELECT COUNT(*) c FROM questions")["c"]), reply_markup=admin_menu())
 
 
 @admin.message(Command("backup"))
