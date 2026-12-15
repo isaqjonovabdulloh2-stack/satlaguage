@@ -16,7 +16,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatMemberStatus, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.filters import Command, CommandObject
+from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -145,6 +145,25 @@ def q_open(qr):
 
 def q_close(qr):
     return (qr["close_at"] if "close_at" in qr.keys() else None) or cfg.close_time
+
+
+def qnum(qr):
+    """Sequential number of a question (#1, #2, #3 ...) = its position by date. Always consecutive,
+    even if questions were added out of order or some were deleted."""
+    return db.one("SELECT COUNT(*) + 1 n FROM questions WHERE qdate < ?", (qr["qdate"],))["n"]
+
+
+def q_by_num(n):
+    """Find a question by its sequential number."""
+    if n < 1:
+        return None
+    return db.one("SELECT * FROM questions ORDER BY qdate LIMIT 1 OFFSET ?", (n - 1,))
+
+
+def parse_num(token):
+    """'3' or '#3' -> 3, otherwise None."""
+    t = (token or "").strip().lstrip("#")
+    return int(t) if t.isdigit() else None
 
 
 def parse_window(text):
@@ -288,21 +307,26 @@ def question_markup(qr, active=True):
 
 async def send_question(chat_id, qr, remaining=None, active=True):
     limit = remaining if remaining is not None else qr["time_limit"]
-    head = f"📝 <b>Daily Question</b> — {qr['qdate']}\n⏱ Time: {fmt_dur(limit)}\n"
+    head = f"📝 <b>Question #{qnum(qr)}</b> — {qr['qdate']}\n⏱ Time: {fmt_dur(limit)}\n"
     head += "Choose your answer using the buttons." if is_mcq(qr) else "✍️ Type your answer (integer, fraction, or decimal)."
     kb = question_markup(qr, active)
+    body = esc(qr["body"]) if qr["body"] else ""
     if qr["kind"] == "photo":
-        extra = f"\n\n{esc(qr['body'])}" if qr["body"] else ""
-        await bot.send_photo(chat_id, qr["file_id"], caption=head + extra, reply_markup=kb)
+        caption = head + (f"\n\n{body}" if body else "")
+        if len(caption) <= 1024:           # Telegram caption limit: everything stays in ONE message
+            await bot.send_photo(chat_id, qr["file_id"], caption=caption, reply_markup=kb)
+        else:
+            await bot.send_photo(chat_id, qr["file_id"], caption=head, reply_markup=kb)
+            await bot.send_message(chat_id, body[:4000])
     else:
-        await bot.send_message(chat_id, head + f"\n\n{esc(qr['body'])}", reply_markup=kb)
+        await bot.send_message(chat_id, head + f"\n\n{body}", reply_markup=kb)
 
 
 async def open_question(qr):
     db.run("UPDATE questions SET status='open', opened_at=? WHERE id=?", (time.time(), qr["id"]))
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="▶️ Start", callback_data=f"start:{qr['id']}")]])
-    text = (f"🔥 <b>SAT 800 League</b>\n\nToday's question ({qr['qdate']}) is ready — Module 2 level.\n"
+    text = (f"🔥 <b>SAT 800 League</b>\n\nQuestion #{qnum(qr)} ({qr['qdate']}) is ready — Module 2 level.\n"
             f"⏱ Time: {fmt_dur(qr['time_limit'])}. Open until {q_close(qr)}.\n"
             "One attempt only. Your personal timer starts when you press \"Start\".")
     ids = [r["tg_id"] for r in db.q("SELECT tg_id FROM users WHERE banned=0")]
@@ -320,7 +344,7 @@ async def close_question(qr):
     db.run("UPDATE questions SET status='closed', closed_at=?, forced=0 WHERE id=?", (time.time(), qr["id"]))
     qr = db.one("SELECT * FROM questions WHERE id=?", (qr["id"],))
     top = daily_top(qr["id"], 3)
-    text = f"🔒 <b>Question Closed</b> ({qr['qdate']})\n\n✅ Correct answer: <b>{esc(' or '.join(accepted(qr)))}</b>"
+    text = f"🔒 <b>Question #{qnum(qr)} Closed</b> ({qr['qdate']})\n\n✅ Correct answer: <b>{esc(' or '.join(accepted(qr)))}</b>"
     if top:
         text += "\n\n🏆 <b>Daily TOP-3</b>\n" + "\n".join(
             f"{MEDALS[i]} {esc(r['full_name'])} — {r['points']} pts ({fmt_time(r['time_spent'])})"
@@ -370,7 +394,7 @@ async def deliver_result(uid, qr, res, timed_out=False):
             f"🔥 Streak ({res['streak']}d): +{res['bonus']}\n\n<b>Total: {res['points']} pts</b>\n"
             f"⏱ Time: {fmt_time(res['elapsed'])} · Current daily rank: #{rank}")
     await bot.send_message(uid, text)
-    png = make_card(u["full_name"], qr["qdate"], res["elapsed luxuries"] if "luxuries" in res else res["elapsed"], res["points"], rank, res["streak"])
+    png = make_card(u["full_name"], f"Question #{qnum(qr)} · {qr['qdate']}", res["elapsed"], res["points"], rank, res["streak"])
     await bot.send_photo(uid, BufferedInputFile(png, "card.png"), caption="📲 Share to your Story and challenge your friends!")
 
 
@@ -619,11 +643,12 @@ You can manage the bot via the menu buttons or using the commands below:
 
 📋 <b>Question Management:</b>
 • <code>/queue</code> — Question queue and reserve days
-• <code>/preview ID</code> — Preview a question
-• <code>/settime ID 20:00-23:30</code> — Set when a question opens/closes (<code>default</code> resets)
-• <code>/del ID</code> — Delete a question (if no attempts made yet)
-• <code>/sol ID url</code> — Attach video solution URL
-• <code>/post_now ID</code> — Open question immediately (for testing)
+Questions are numbered #1, #2, #3 … in date order — use that number everywhere.
+• <code>/preview 3</code> — Preview question #3
+• <code>/settime 3 20:00-20:03</code> or simply <code>#3 20:00-20:03</code> — Change when question #3 opens/closes (<code>default</code> resets)
+• <code>/del 3</code> — Delete a question (if no attempts made yet)
+• <code>/sol 3 url</code> — Attach video solution URL
+• <code>/post_now 3</code> — Open question immediately (for testing)
 • <code>/close_now</code> — Close currently open questions
 
 📊 <b>Stats & Users:</b>
@@ -663,6 +688,8 @@ def parse_date_input(text: str) -> str:
         return today()
     if t in ("tomorrow", "ertaga"):
         return (now().date() + timedelta(days=1)).isoformat()
+    if not t:
+        raise ValueError("Invalid date format")
     first_token = t.split()[0]
     for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y"):
         try:
@@ -788,6 +815,9 @@ async def a_add_problem(m: Message, state: FSMContext):
         await state.clear()
         return await m.answer("❌ Question creation cancelled.", reply_markup=admin_menu())
     
+    if m.text and (m.text in ADMIN_MENU_TEXTS or m.text.startswith("/")):
+        return await m.answer("📝 Please send the question <b>image</b> or <b>text</b> first, or press ❌ Cancel.")
+
     if m.photo:
         kind = "photo"
         file_id = m.photo[-1].file_id
@@ -935,14 +965,14 @@ async def a_add_window(m: Message, state: FSMContext):
         "INSERT INTO questions(qdate, kind, file_id, body, answers, time_limit, open_at, close_at) VALUES(?,?,?,?,?,?,?,?)",
         (data["qdate"], data["kind"], data["file_id"], data["body"], data["answers"], limit, o_at, c_at)
     )
-    qid = cur.lastrowid
+    num = qnum({"qdate": data["qdate"]})
     await m.answer(
-        f"✅ <b>Question successfully saved! (#{qid})</b>\n\n"
+        f"✅ <b>Question successfully saved! (#{num})</b>\n\n"
         f"📅 Date: <b>{data['qdate']}</b>\n"
         f"🔑 Correct answer: <b>{esc(data['answers'])}</b>\n"
         f"⏱ Time limit: <b>{fmt_dur(limit)}</b> ({limit} seconds)\n"
         f"🕗 Opens <b>{o_at or cfg.open_time}</b>, closes <b>{c_at or cfg.close_time}</b>\n\n"
-        f"Preview question: /preview {qid}",
+        f"Preview question: /preview {num}",
         reply_markup=admin_menu()
     )
 
@@ -959,7 +989,7 @@ async def add_question(m: Message):
         return await m.answer(usage)
     try:
         d = next_free_date() if parts[0].lower() in ("next", "keyingi") else parse_date_input(parts[0])
-        limit = int(parts[2]) if len(parts) > 2 and parts[2] else cfg.default_time
+        limit = parse_duration(parts[2]) if len(parts) > 2 and parts[2] else cfg.default_time
         o_at, c_at = parse_window(" ".join(parts[3:])) if len(parts) > 3 else (None, None)
     except ValueError:
         return await m.answer(usage)
@@ -974,7 +1004,8 @@ async def add_question(m: Message):
     cur = db.run("INSERT INTO questions(qdate, kind, file_id, body, answers, time_limit, open_at, close_at) VALUES(?,?,?,?,?,?,?,?)",
                  (d, kind, fid, body, parts[1], limit, o_at, c_at))
     win = f" | 🕗 {o_at or cfg.open_time}–{c_at or cfg.close_time}"
-    await m.answer(f"✅ Question #{cur.lastrowid} added: {d} | {parts[1]} | {limit}s{win}\n/preview {cur.lastrowid}",
+    n = qnum({"qdate": d})
+    await m.answer(f"✅ Question #{n} added: {d} | {parts[1]} | {limit}s{win}\n/preview {n}",
                    reply_markup=admin_menu())
 
 
@@ -989,7 +1020,8 @@ async def a_add_text(m: Message):
 
 
 def arg_id(cmd: CommandObject):
-    return int(cmd.args.split()[0]) if cmd.args and cmd.args.split()[0].isdigit() else None
+    """First argument as a question number ('3' or '#3'), or None."""
+    return parse_num(cmd.args.split()[0]) if cmd.args and cmd.args.split() else None
 
 
 @admin.message(Command("queue"))
@@ -999,7 +1031,7 @@ async def a_queue(m: Message):
     if not rows:
         return await m.answer("📋 Queue is empty. Press the button to add a new question.", reply_markup=admin_menu())
     for r in rows:
-        txt = f"#{r['id']} · {r['qdate']} · {r['answers']} · {r['time_limit']}s · {r['status']} · 🕗 {q_open(r)}–{q_close(r)}{' · 📹' if r['solution_url'] else ''}"
+        txt = f"#{qnum(r)} · {r['qdate']} · {r['answers']} · {r['time_limit']}s · {r['status']} · 🕗 {q_open(r)}–{q_close(r)}{' · 📹' if r['solution_url'] else ''}"
         if r['kind'] == 'photo' and r['file_id']:
             try:
                 await bot.send_photo(m.chat.id, r['file_id'], caption=txt)
@@ -1012,76 +1044,100 @@ async def a_queue(m: Message):
     await m.answer(f"📋 <b>Queue Summary</b>\nTotal: {len(rows)} questions\nReserve: {reserve_count} days", reply_markup=admin_menu())
 
 
-@admin.message(Command("settime"))
-async def a_settime(m: Message, command: CommandObject):
-    qid = arg_id(command)
-    usage = "Format: <code>/settime ID 20:00-23:30</code> (or <code>/settime ID default</code>)"
-    if not qid:
-        return await m.answer(usage)
-    qr = db.one("SELECT * FROM questions WHERE id=?", (qid,))
+async def apply_settime(m: Message, n, rest):
+    """Change opening/closing time of question #n. rest = '20:00-20:03' | '21:15' | 'default'."""
+    usage = "Format: <code>/settime 3 20:00-20:03</code> or just <code>#3 20:00-20:03</code> (<code>default</code> resets)"
+    qr = q_by_num(n) if n else None
     if not qr:
-        return await m.answer(f"Question #{qid} not found.")
-    if qr["status"] not in ("queued", "open"):
-        return await m.answer(f"Question #{qid} is already {qr['status']}.")
-    rest = command.args.split(None, 1)[1] if len(command.args.split(None, 1)) > 1 else ""
+        return await m.answer(f"❌ Question #{n} not found.\n" + usage if n else usage)
+    if qr["status"] == "closed":
+        return await m.answer(f"❌ Question #{n} is already closed — its time can no longer be changed.")
+    if qr["status"] == "skipped" and qr["qdate"] < today():
+        return await m.answer(f"❌ Question #{n} was skipped and its date ({qr['qdate']}) has passed. "
+                              "Add it again with a new date.")
     try:
         o_at, c_at = parse_window(rest)
     except ValueError:
         return await m.answer("❌ Invalid time.\n" + usage + "\nThe opening time must be earlier than the closing time.")
-    db.run("UPDATE questions SET open_at=?, close_at=? WHERE id=?", (o_at, c_at, qid))
-    await m.answer(f"✅ Question #{qid} ({qr['qdate']}) opens at <b>{o_at or cfg.open_time}</b> and closes at <b>{c_at or cfg.close_time}</b>.")
+    new_open, new_close = o_at or cfg.open_time, c_at or cfg.close_time
+    if qr["status"] != "open" and qr["qdate"] == today() and hm(new_close) <= minutes_now():
+        return await m.answer(f"❌ {new_open}–{new_close} has already passed today (now {now():%H:%M}). "
+                              "Choose a later time, otherwise the question would be skipped.")
+    status = "queued" if qr["status"] == "skipped" else qr["status"]   # a skipped question comes back to life
+    db.run("UPDATE questions SET open_at=?, close_at=?, status=? WHERE id=?", (o_at, c_at, status, qr["id"]))
+    await m.answer(f"✅ Question #{n} ({qr['qdate']}) opens at <b>{new_open}</b> and closes at <b>{new_close}</b>.")
+
+
+@admin.message(Command("settime"))
+async def a_settime(m: Message, command: CommandObject):
+    parts = (command.args or "").split(None, 1)
+    n = parse_num(parts[0]) if parts else None
+    await apply_settime(m, n, parts[1] if len(parts) > 1 else "")
+
+
+# plain message from the admin: "#3 20:00-20:03"  ->  same as /settime 3 20:00-20:03
+_SETTIME_MSG = r"^\s*#\s*\d+\s+\d{1,2}:\d{2}.*$"
+
+
+@admin.message(StateFilter(None), F.text.regexp(_SETTIME_MSG))
+async def a_settime_plain(m: Message):
+    num, _, rest = m.text.strip().partition(" ")
+    await apply_settime(m, parse_num(num), rest)
 
 
 @admin.message(Command("preview"))
 async def a_preview(m: Message, command: CommandObject):
-    qid = arg_id(command)
-    if not qid:
-        return await m.answer("Format: /preview ID")
-    qr = db.one("SELECT * FROM questions WHERE id=?", (qid,))
+    n = arg_id(command)
+    if not n:
+        return await m.answer("Format: /preview 3")
+    qr = q_by_num(n)
     if not qr:
-        return await m.answer(f"Question #{qid} not found.")
+        return await m.answer(f"Question #{n} not found.")
     await send_question(m.chat.id, qr)
-    await m.answer(f"Answer: <b>{esc(qr['answers'])}</b> · {qr['qdate']} · {qr['status']}")
+    await m.answer(f"#{n} · Answer: <b>{esc(qr['answers'])}</b> · {qr['qdate']} · {qr['status']} · "
+                   f"🕗 {q_open(qr)}–{q_close(qr)}")
 
 
 @admin.message(Command("del"))
 async def a_del(m: Message, command: CommandObject):
-    qid = arg_id(command)
-    if not qid or not db.one("SELECT 1 FROM questions WHERE id=?", (qid,)):
-        return await m.answer("Format: /del ID")
-    if db.one("SELECT 1 FROM attempts WHERE question_id=?", (qid,)):
+    n = arg_id(command)
+    qr = q_by_num(n) if n else None
+    if not qr:
+        return await m.answer("Format: /del 3")
+    if db.one("SELECT 1 FROM attempts WHERE question_id=?", (qr["id"],)):
         return await m.answer("❌ Cannot delete: this question already has attempts.")
-    db.run("DELETE FROM questions WHERE id=?", (qid,))
-    await m.answer("🗑 Deleted.", reply_markup=admin_menu())
+    db.run("DELETE FROM questions WHERE id=?", (qr["id"],))
+    await m.answer(f"🗑 Question #{n} deleted. The numbers after it have shifted down automatically.", reply_markup=admin_menu())
 
-
-@admin.message(Command("sol"))
 
 @admin.message(Command("testnoi"))
 async def a_testnoi(m: Message, command: CommandObject):
-    qid = 1
-    if command.args and command.args.strip().isdigit():
-        qid = int(command.args.strip())
-    qr = db.one("SELECT * FROM questions WHERE id=?", (qid,))
+    """Test cleanup: deletes a question TOGETHER WITH its attempts. The number is required."""
+    n = arg_id(command)
+    qr = q_by_num(n) if n else None
     if not qr:
-        return await m.answer(f"❌ Test question #{qid} not found.")
-    db.run("DELETE FROM attempts WHERE question_id=?", (qid,))
-    db.run("DELETE FROM questions WHERE id=?", (qid,))
-    await m.answer(f"✅ Test question #{qid} and its attempts have been deleted.", reply_markup=admin_menu())
+        return await m.answer("Format: /testnoi 3 (deletes question #3 and all its attempts)")
+    db.run("DELETE FROM attempts WHERE question_id=?", (qr["id"],))
+    db.run("DELETE FROM questions WHERE id=?", (qr["id"],))
+    await m.answer(f"✅ Question #{n} and its attempts have been deleted.", reply_markup=admin_menu())
+
+
+@admin.message(Command("sol"))
 async def a_sol(m: Message, command: CommandObject):
     p = (command.args or "").split()
-    if len(p) != 2 or not p[0].isdigit():
-        return await m.answer("Format: /sol ID url")
-    db.run("UPDATE questions SET solution_url=? WHERE id=?", (p[1], int(p[0])))
-    await m.answer("✅ Solution link saved.")
+    qr = q_by_num(parse_num(p[0])) if len(p) == 2 and parse_num(p[0]) else None
+    if not qr:
+        return await m.answer("Format: /sol 3 url")
+    db.run("UPDATE questions SET solution_url=? WHERE id=?", (p[1], qr["id"]))
+    await m.answer(f"✅ Solution link saved for question #{qnum(qr)}.")
 
 
 @admin.message(Command("post_now"))
 async def a_post_now(m: Message, command: CommandObject):
-    qid = arg_id(command)
-    if not qid:
-        return await m.answer("Format: /post_now ID")
-    qr = db.one("SELECT * FROM questions WHERE id=?", (qid,))
+    n = arg_id(command)
+    if not n:
+        return await m.answer("Format: /post_now 3")
+    qr = q_by_num(n)
     if not qr:
         return await m.answer("Question not found.")
     if qr["status"] == "open":
