@@ -1,6 +1,7 @@
 import asyncio
 import csv
 import hashlib
+import json
 import html
 import io
 import logging
@@ -63,13 +64,14 @@ BTN_ADMIN_STATS = "📊 Statistics"
 BTN_ADMIN_BROADCAST = "📣 Broadcast"
 BTN_ADMIN_BACKUP = "💾 Backup"
 BTN_ADMIN_DEL = "🗑 Delete Question"
+BTN_ADMIN_TOP = "🏆 Monthly TOP-20 (admin)"
 BTN_ADMIN_TO_USER = "👤 User Mode"
 BTN_ADMIN_HELP = "🛠 Help / Commands"
 BTN_USER_TO_ADMIN = "⚙️ Admin Panel"
 
 ADMIN_MENU_TEXTS = {
     BTN_ADMIN_ADD, BTN_ADMIN_QUEUE, BTN_ADMIN_STATS,
-    BTN_ADMIN_BROADCAST, BTN_ADMIN_BACKUP, BTN_ADMIN_TO_USER, BTN_ADMIN_DEL,
+    BTN_ADMIN_BROADCAST, BTN_ADMIN_BACKUP, BTN_ADMIN_TO_USER, BTN_ADMIN_DEL, BTN_ADMIN_TOP,
     BTN_ADMIN_HELP, BTN_USER_TO_ADMIN, "❌ Cancel", "❌ Bekor qilish"
 }
 
@@ -96,7 +98,7 @@ def admin_menu():
         keyboard=[
             [KeyboardButton(text=BTN_ADMIN_ADD)],
             [KeyboardButton(text=BTN_ADMIN_QUEUE), KeyboardButton(text=BTN_ADMIN_DEL)],
-            [KeyboardButton(text=BTN_ADMIN_STATS)],
+            [KeyboardButton(text=BTN_ADMIN_STATS), KeyboardButton(text=BTN_ADMIN_TOP)],
             [KeyboardButton(text=BTN_ADMIN_BROADCAST), KeyboardButton(text=BTN_ADMIN_BACKUP)],
             [KeyboardButton(text=BTN_ADMIN_TO_USER), KeyboardButton(text=BTN_ADMIN_HELP)],
         ],
@@ -109,7 +111,7 @@ RULES = """📜 <b>Competition Rules</b>
 
 1. Participation is free. Each person may compete with only one Telegram account. If a second account is detected, both accounts will be disqualified.
 2. You must subscribe to {channel} to participate.
-3. Each question allows one attempt. Once you press "Start", the timer cannot be paused.
+3. Each question allows one attempt. {attempt_rule}
 4. Sharing questions or answers, as well as using AI or help from another person, is prohibited. Suspicious results will be reviewed.
 5. Monthly TOP-20 players will be invited to the final. Identity verification with an ID document is required at the final.
 6. The winner is determined by the final mock score. The organizer's decision is final.
@@ -226,22 +228,27 @@ def week_bounds(d=None):
     return mon.isoformat(), (mon + timedelta(days=6)).isoformat()
 
 
-async def broadcast(user_ids, send):
-    ok = 0
-    for uid in user_ids:
+async def broadcast(user_ids, send, concurrency=1):
+    """Call send(uid) for every id. concurrency>1 sends to several users at once (keeps big audiences fast)."""
+    async def one(uid):
         for _ in range(3):
             try:
                 await send(uid)
-                ok += 1
-                break
+                return 1
             except TelegramRetryAfter as e:
                 await asyncio.sleep(e.retry_after + 1)
             except (TelegramForbiddenError, TelegramBadRequest):
-                break
+                return 0
             except Exception:
                 log.exception("Broadcast error")
-                break
-        await asyncio.sleep(0.05)
+                return 0
+        return 0
+
+    ok = 0
+    ids = list(user_ids)
+    for i in range(0, len(ids), concurrency):
+        ok += sum(await asyncio.gather(*(one(u) for u in ids[i:i + concurrency])))
+        await asyncio.sleep(0.05 * concurrency)
     return ok
 
 
@@ -266,7 +273,7 @@ def ranking(d_from, d_to, limit=None):
     placeholders = ','.join(['?'] * len(excluded)) if excluded else '0'
     sql = f"""SELECT u.tg_id, u.full_name, u.username, SUM(a.points) pts, SUM(a.correct) cor, SUM(a.time_spent) tm
              FROM attempts a JOIN users u ON u.tg_id=a.user_id JOIN questions qq ON qq.id=a.question_id
-             WHERE a.finished_at IS NOT NULL AND qq.qdate BETWEEN ? AND ? AND u.banned=0
+             WHERE a.finished_at IS NOT NULL AND a.answer IS NOT NULL AND qq.qdate BETWEEN ? AND ? AND u.banned=0
                AND u.tg_id NOT IN ({placeholders})
                AND LOWER(COALESCE(u.full_name, '')) NOT LIKE '%admin%abu%'
                AND LOWER(COALESCE(u.username, '')) NOT LIKE '%admin%abu%'
@@ -308,9 +315,10 @@ def question_markup(qr, active=True):
     return None
 
 
-async def send_question(chat_id, qr, remaining=None, active=True):
+async def send_question(chat_id, qr, remaining=None, active=True, auto=False):
     limit = remaining if remaining is not None else qr["time_limit"]
-    head = f"📝 <b>Question #{qnum(qr)}</b> — {qr['qdate']}\n⏱ Time: {fmt_dur(limit)}\n"
+    head = "🔥 <b>SAT 800 League</b> — new question! Your timer is running.\n\n" if auto else ""
+    head += f"📝 <b>Question #{qnum(qr)}</b> — {qr['qdate']}\n⏱ Time: {fmt_dur(limit)}\n"
     head += "Choose your answer using the buttons." if is_mcq(qr) else "✍️ Type your answer (integer, fraction, or decimal)."
     kb = question_markup(qr, active)
     body = esc(qr["body"]) if qr["body"] else ""
@@ -325,20 +333,61 @@ async def send_question(chat_id, qr, remaining=None, active=True):
         await bot.send_message(chat_id, head + f"\n\n{body}", reply_markup=kb)
 
 
-async def open_question(qr):
-    db.run("UPDATE questions SET status='open', opened_at=? WHERE id=?", (time.time(), qr["id"]))
+async def deliver_question(uid, qr, auto=False):
+    """Send the question to one user and start his personal timer right now (no 'Start' button).
+    Not subscribed -> he gets the subscribe notice with a Start button instead. Returns True if the question was sent."""
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="▶️ Start", callback_data=f"start:{qr['id']}")]])
-    text = (f"🔥 <b>SAT 800 League</b>\n\nQuestion #{qnum(qr)} ({qr['qdate']}) is ready — Module 2 level.\n"
-            f"⏱ Time: {fmt_dur(qr['time_limit'])}. Open until {q_close(qr)}.\n"
-            "One attempt only. Your personal timer starts when you press \"Start\".")
+    if not await subscribed(uid):
+        await bot.send_message(uid, f"🔥 <b>Question #{qnum(qr)} is open</b>, but you must subscribe to {cfg.channel} first: "
+                                    f"{channel_link()}\nThen press \"Start\".", reply_markup=kb)
+        return False
+    att = db.one("SELECT * FROM attempts WHERE question_id=? AND user_id=?", (qr["id"], uid))
+    if att and att["finished_at"]:
+        return False
+    created = False
+    if not att:
+        try:
+            db.run("INSERT INTO attempts(question_id, user_id, started_at) VALUES(?,?,?)", (qr["id"], uid, time.time()))
+            created = True
+        except sqlite3.IntegrityError:
+            pass
+        att = db.one("SELECT * FROM attempts WHERE question_id=? AND user_id=?", (qr["id"], uid))
+    left = qr["time_limit"] - (time.time() - att["started_at"])
+    if left <= 0:
+        await bot.send_message(uid, "⏰ Your time for this question has already run out.")
+        return False
+    try:
+        await send_question(uid, qr, remaining=max(1, round(left)), auto=auto)
+    except Exception:
+        if created:       # the user could not be reached (blocked the bot...): do not keep a phantom attempt
+            db.run("DELETE FROM attempts WHERE id=? AND finished_at IS NULL", (att["id"],))
+        raise
+    return True
+
+
+async def open_question(qr):
+    db.run("UPDATE questions SET status='open', opened_at=? WHERE id=?", (time.time(), qr["id"]))
     ids = [r["tg_id"] for r in db.q("SELECT tg_id FROM users WHERE banned=0")]
+    if cfg.auto_start:
+        qr = db.one("SELECT * FROM questions WHERE id=?", (qr["id"],))
 
-    async def send(uid):
-        await bot.send_message(uid, text, reply_markup=kb)
+        async def send(uid):
+            await deliver_question(uid, qr, auto=True)
 
-    bg(broadcast(ids, send))
-    log.info("Question #%s opened (%d users)", qr["id"], len(ids))
+        bg(broadcast(ids, send, concurrency=5))
+    else:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="▶️ Start", callback_data=f"start:{qr['id']}")]])
+        text = (f"🔥 <b>SAT 800 League</b>\n\nQuestion #{qnum(qr)} ({qr['qdate']}) is ready — Module 2 level.\n"
+                f"⏱ Time: {fmt_dur(qr['time_limit'])}. Open until {q_close(qr)}.\n"
+                "One attempt only. Your personal timer starts when you press \"Start\".")
+
+        async def send(uid):
+            await bot.send_message(uid, text, reply_markup=kb)
+
+        bg(broadcast(ids, send))
+    log.info("Question #%s opened (%d users, auto_start=%s)", qr["id"], len(ids), cfg.auto_start)
 
 
 async def close_question(qr):
@@ -457,7 +506,9 @@ async def cmd_name(m: Message, state: FSMContext):
 @user.message(Command("rules"))
 @user.message(F.text == BTN_RULES)
 async def cmd_rules(m: Message):
-    await m.answer(RULES.format(channel=cfg.channel))
+    attempt_rule = ("The timer starts the moment the question is sent to you and cannot be paused."
+                    if cfg.auto_start else 'Once you press "Start", the timer cannot be paused.')
+    await m.answer(RULES.format(channel=cfg.channel, attempt_rule=attempt_rule))
 
 
 def valid_name(t):
@@ -509,6 +560,9 @@ async def cmd_today(m: Message):
     att = db.one("SELECT * FROM attempts WHERE question_id=? AND user_id=?", (qr["id"], m.from_user.id))
     if att and att["finished_at"]:
         return await m.answer("You have already answered today's question. ✅")
+    if cfg.auto_start:       # the question normally arrives by itself; /today covers late joiners
+        await deliver_question(m.from_user.id, qr, auto=False)
+        return
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="▶️ Start", callback_data=f"start:{qr['id']}")]])
     await m.answer(f"📝 Today's question is ready. Time: {fmt_dur(qr['time_limit'])}.", reply_markup=kb)
@@ -540,7 +594,7 @@ async def cb_start(c: CallbackQuery):
             pass
         att = db.one("SELECT * FROM attempts WHERE question_id=? AND user_id=?", (qid, uid))
     await c.answer()
-    remaining = max(1, int(qr["time_limit"] - (time.time() - att["started_at"])))
+    remaining = max(1, round(qr["time_limit"] - (time.time() - att["started_at"])))
     await send_question(uid, qr, remaining=remaining)
 
 
@@ -656,6 +710,7 @@ Questions are numbered #1, #2, #3 … in date order — use that number everywhe
 • <code>/close_now</code> — Close currently open questions
 
 📊 <b>Stats & Users:</b>
+• <b>🏆 Monthly TOP-20 (admin)</b> / <code>/admintop [YYYY-MM]</code> — TOP-20 with @username or chat link, plus a button to reset their points to 0
 • <code>/stats</code> — Bot statistics & user counts
 • <code>/export [YYYY-MM]</code> — Export monthly ranking as CSV
 • <code>/referrals</code> — Top referrers leaderboard
@@ -1257,7 +1312,7 @@ async def a_stats(m: Message):
     users = db.one("SELECT COUNT(*) c FROM users")["c"]
     banned = db.one("SELECT COUNT(*) c FROM users WHERE banned=1")["c"]
     part = db.one("""SELECT COUNT(*) c FROM attempts a JOIN questions qq ON qq.id=a.question_id
-                     WHERE qq.qdate=?""", (today(),))["c"]
+                     WHERE qq.qdate=? AND a.answer IS NOT NULL""", (today(),))["c"]
     try:
         subs = await bot.get_chat_member_count(cfg.channel)
     except Exception:
@@ -1278,6 +1333,97 @@ async def a_export(m: Message, command: CommandObject):
         w.writerow([i, r["tg_id"], r["full_name"], r["username"] or "", r["pts"], r["cor"], round(r["tm"])])
     data = ("\ufeff" + buf.getvalue()).encode("utf-8")
     await m.answer_document(BufferedInputFile(data, f"ranking_{prefix}.csv"), caption=f"{prefix}: {len(rows)} participants")
+
+
+def _contact(r):
+    if r["username"]:
+        return f"@{esc(r['username'])}"
+    return f'<a href="tg://user?id={r["tg_id"]}">💬 open chat</a>'
+
+
+def admin_top_text(prefix, rows):
+    lines = []
+    for i, r in enumerate(rows, 1):
+        mark = MEDALS[i - 1] if i <= 3 else f"{i}."
+        lines.append(f"{mark} <b>{esc(r['full_name'])}</b> — {r['pts']} pts\n      {_contact(r)} · <code>{r['tg_id']}</code>")
+    return f"🏆 <b>Monthly TOP-20 ({prefix})</b>\n\n" + "\n".join(lines)
+
+
+async def send_admin_top(m: Message, prefix=None):
+    prefix = prefix or now().strftime("%Y-%m")
+    rows = ranking(*month_bounds(prefix), limit=20)
+    if not rows:
+        return await m.answer("Leaderboard is empty.", reply_markup=admin_menu())
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="♻️ Reset points of these TOP-20 to 0", callback_data=f"t20ask:{prefix}")]])
+    await m.answer(admin_top_text(prefix, rows), reply_markup=kb)
+
+
+@admin.message(F.text == BTN_ADMIN_TOP)
+async def a_top_button(m: Message):
+    await send_admin_top(m)
+
+
+@admin.message(Command("admintop"))
+async def a_top_cmd(m: Message, command: CommandObject):
+    arg = (command.args or "").strip()
+    if arg and not re.fullmatch(r"\d{4}-\d{2}", arg):
+        return await m.answer("Format: /admintop   or   /admintop 2026-12")
+    await send_admin_top(m, arg or None)
+
+
+@admin.callback_query(F.data.startswith("t20ask:"))
+async def cb_t20_ask(c: CallbackQuery):
+    prefix = c.data.split(":", 1)[1]
+    rows = ranking(*month_bounds(prefix), limit=20)
+    if not rows:
+        return await c.answer("Leaderboard is empty.", show_alert=True)
+    db.set_kv("t20snap", json.dumps({"month": prefix, "ids": [r["tg_id"] for r in rows]}))
+    names = "\n".join(f"{i}. {esc(r['full_name'])} — {r['pts']} pts" for i, r in enumerate(rows, 1))
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Yes, reset to 0", callback_data=f"t20yes:{prefix}"),
+        InlineKeyboardButton(text="↩️ Cancel", callback_data="t20no")]])
+    await c.answer()
+    await c.message.answer(
+        f"⚠️ <b>Set the points of these {len(rows)} users to 0 ({prefix})?</b>\n\n{names}\n\n"
+        "Their attempts stay, only the points become 0. A backup of the current data is sent to you first "
+        "(restore it with /restore if you change your mind).", reply_markup=kb)
+
+
+@admin.callback_query(F.data == "t20no")
+async def cb_t20_cancel(c: CallbackQuery):
+    await c.answer("Cancelled")
+    try:
+        await c.message.edit_text("↩️ Cancelled. Nothing was changed.")
+    except TelegramBadRequest:
+        pass
+
+
+@admin.callback_query(F.data.startswith("t20yes:"))
+async def cb_t20_yes(c: CallbackQuery):
+    prefix = c.data.split(":", 1)[1]
+    try:
+        snap = json.loads(db.get_kv("t20snap") or "{}")
+    except ValueError:
+        snap = {}
+    ids = snap.get("ids") or []
+    if snap.get("month") != prefix or not ids:
+        return await c.answer("This confirmation has expired. Open the TOP-20 again.", show_alert=True)
+    await c.answer("Working...")
+    await auto_backup(force=True)                     # copy of the data BEFORE the reset
+    lo, hi = month_bounds(prefix)
+    ph = ",".join("?" * len(ids))
+    cur = db.run(f"""UPDATE attempts SET points=0, base=0, speed=0, streak_bonus=0
+                     WHERE points != 0 AND user_id IN ({ph})
+                       AND question_id IN (SELECT id FROM questions WHERE qdate BETWEEN ? AND ?)""", (*ids, lo, hi))
+    db.set_kv("t20snap", "")
+    await auto_backup(force=True)                     # copy AFTER the reset
+    text = (f"♻️ Done. Points set to 0 for {len(ids)} users ({prefix}); {cur.rowcount} attempt(s) changed.\n"
+            "The data before the reset was sent to you as a backup file.")
+    try:
+        await c.message.edit_text(text)
+    except TelegramBadRequest:
+        await c.message.answer(text)
 
 
 @admin.message(Command("referrals"))
@@ -1380,7 +1526,8 @@ def _sig():
     r = db.one("SELECT (SELECT COUNT(*) FROM users) u, (SELECT COUNT(*) FROM questions) q, "
                "(SELECT COUNT(*) FROM attempts) a, (SELECT COALESCE(SUM(banned),0) FROM users) b, "
                "(SELECT COALESCE(MAX(finished_at),0) FROM attempts) f, "
-               "(SELECT COUNT(*) FROM questions WHERE status!='queued') s")
+               "(SELECT COUNT(*) FROM questions WHERE status!='queued') s, "
+               "(SELECT COALESCE(SUM(points),0) FROM attempts) p")
     return tuple(r)
 
 
