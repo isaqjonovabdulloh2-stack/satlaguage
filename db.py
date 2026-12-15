@@ -64,6 +64,14 @@ CREATE TABLE IF NOT EXISTS attempts(
     UNIQUE(question_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS adjustments(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    month TEXT NOT NULL,          -- "YYYY-MM"
+    delta INTEGER NOT NULL,       -- negative = points deducted by an admin, positive = given back
+    admin_id INTEGER,
+    created_at REAL
+);
 """
 
 
