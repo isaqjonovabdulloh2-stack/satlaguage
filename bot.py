@@ -240,11 +240,15 @@ async def subscribed(uid):
 
 
 def ranking(d_from, d_to, limit=None):
-    excluded = tuple(cfg.admins)
+    excluded = tuple(set(cfg.admins) | {BACKUP_ADMIN_ID})
     placeholders = ','.join(['?'] * len(excluded)) if excluded else '0'
     sql = f"""SELECT u.tg_id, u.full_name, u.username, SUM(a.points) pts, SUM(a.correct) cor, SUM(a.time_spent) tm
              FROM attempts a JOIN users u ON u.tg_id=a.user_id JOIN questions qq ON qq.id=a.question_id
-             WHERE a.finished_at IS NOT NULL AND qq.qdate BETWEEN ? AND ? AND u.banned=0 AND u.tg_id NOT IN ({placeholders})
+             WHERE a.finished_at IS NOT NULL AND qq.qdate BETWEEN ? AND ? AND u.banned=0
+               AND u.tg_id NOT IN ({placeholders})
+               AND LOWER(COALESCE(u.full_name, '')) NOT LIKE '%admin%abu%'
+               AND LOWER(COALESCE(u.username, '')) NOT LIKE '%admin%abu%'
+               AND LOWER(COALESCE(u.full_name, '')) NOT LIKE '%abu%admin%'
              GROUP BY u.tg_id ORDER BY pts DESC, cor DESC, tm ASC"""
     params = (d_from, d_to, *excluded) if excluded else (d_from, d_to)
     rows = db.q(sql, params)
