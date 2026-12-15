@@ -12,7 +12,12 @@ def calc_points(limit: int, elapsed: float, streak: int):
 
 
 def _parse(s: str):
-    s = s.strip().replace(" ", "").replace(",", ".")
+    s = s.strip()
+    if re.fullmatch(r"[-\u2212]?\d+\s+\d+\s*/\s*\d+", s):      # mixed number "2 4/7" is not a valid grid-in answer
+        return None
+    for bad, good in (("\u2044", "/"), ("\u2215", "/"), ("\uff0f", "/"), ("\u2212", "-")):   # fancy slash / minus
+        s = s.replace(bad, good)
+    s = s.replace(" ", "").replace(",", ".").rstrip(".;")        # "18/7." -> "18/7"
     if re.fullmatch(r"-?\d+/\d+", s):
         a, b = s.split("/")
         if int(b) == 0:
