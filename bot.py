@@ -492,17 +492,17 @@ def finalize(att, qr, answer, correct, elapsed):
 
 async def deliver_result(uid, qr, res, timed_out=False):
     if timed_out:
-        await bot.send_message(uid, "⏰ <b>Time's up.</b> 0 points for this question, streak reset to 0.\n"
+        await bot.send_message(uid, "⏰ <b>Time's up.</b> 0 points for this question.\n"
                                     f"The correct answer will be posted at {q_close(qr)}.")
         return
     if res["points"] == 0:
-        await bot.send_message(uid, "❌ <b>Incorrect answer.</b> 0 points, streak reset to 0.\n"
+        await bot.send_message(uid, "❌ <b>Incorrect answer.</b> 0 points.\n"
                                     f"The correct answer will be posted at {q_close(qr)}.")
         return
     u = db.one("SELECT full_name FROM users WHERE tg_id=?", (uid,))
     rank = daily_rank(qr["id"], uid)
     text = (f"✅ <b>Correct!</b>\n\n💯 Base: {res['base']}\n⚡ Speed: +{res['speed']}\n"
-            f"🔥 Streak ({res['streak']}d): +{res['bonus']}\n\n<b>Total: {res['points']} pts</b>\n"
+            f"\n<b>Total: {res['points']} pts</b>\n"
             f"⏱ Time: {fmt_time(res['elapsed'])} · Current daily rank: #{rank}")
     await bot.send_message(uid, text)
     png = make_card(u["full_name"], f"Question #{qnum(qr)} · {qr['qdate']}", res["elapsed"], res["points"], rank, res["streak"])
