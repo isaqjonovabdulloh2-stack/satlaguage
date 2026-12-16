@@ -51,13 +51,14 @@ BACKUP_ADMIN_ID = 8488328091
 BTN_TODAY = "📝 Today's question"
 BTN_ME = "👤 My stats"
 BTN_TOP = "🏆 Monthly TOP-20"
-BTN_WEEK = "📅 Weekly TOP-10"
+BTN_WEEK = "⚡ Faster TOP-10"
+BTN_WEEK_OLD = "📅 Weekly TOP-10"   # old keyboards
 BTN_INVITE = "👥 Invite Friends"
 BTN_INVITE_OLD = "🔗 Invite"   # old keyboards that users still have
 BTN_RULES = "📜 Rules"
 BTN_NAME = "✏️ Change name"
 BTN_APP = "📱 Mini App"
-MENU_TEXTS = {BTN_TODAY, BTN_ME, BTN_TOP, BTN_WEEK, BTN_INVITE, BTN_INVITE_OLD, BTN_RULES, BTN_NAME, BTN_APP}
+MENU_TEXTS = {BTN_TODAY, BTN_ME, BTN_TOP, BTN_WEEK, BTN_WEEK_OLD, BTN_INVITE, BTN_INVITE_OLD, BTN_RULES, BTN_NAME, BTN_APP}
 
 # ---- bottom menu for admins ----
 BTN_ADMIN_ADD = "➕ Add Question"
@@ -356,11 +357,12 @@ def daily_rank(qid, uid):
     return 0
 
 
-def top_lines(rows, medals=True):
+def top_lines(rows, medals=True, show_time=False):
     out = []
     for i, r in enumerate(rows, 1):
         mark = MEDALS[i - 1] if medals and i <= 3 else f"{i}."
-        out.append(f"{mark} {esc(r['full_name'])} — {r['pts']} pts")
+        extra = f" · ⏱ {int(round(r['tm']))} sec" if show_time else ""
+        out.append(f"{mark} {esc(r['full_name'])} — {r['pts']} pts{extra}")
     return "\n".join(out)
 
 
@@ -526,13 +528,17 @@ class Reg(StatesGroup):
     name = State()
 
 
+class UserReply(StatesGroup):
+    text = State()
+
+
 class Rename(StatesGroup):
     name = State()
 
 
 def welcome():
     return (f"🏆 <b>SAT 800 League</b>\n\nOne challenging SAT Math question every day at {cfg.open_time} (Tashkent time), closing at {cfg.close_time}. TOP-20 take a hard mock at the end of the month.\n\n"
-            "/today — today's question\n/me — my stats\n/top — monthly TOP-20\n/week — weekly TOP-10\n"
+            "/today — today's question\n/me — my stats\n/top — monthly TOP-20\n/faster — fastest solvers TOP-10\n"
             "/invite — invite friends\n/rules — rules\n/name — change name\n\n"
             f"{REFERRAL_NOTICE}\n\n"
             f"Main channel: {channel_html()}")
@@ -551,6 +557,11 @@ class SubGate(BaseMiddleware):
         u = event.from_user
         if u is None or u.id in cfg.admins:
             return await handler(event, data)
+        st = data.get("state")
+        if st is not None and isinstance(event, Message) and (event.text or "").strip():
+            t = event.text.strip()
+            if (t in MENU_TEXTS or t.startswith("/")) and await st.get_state() == UserReply.text.state:
+                await st.clear()          # a menu button / command cancels a pending reply
         if isinstance(event, Message):
             if (event.text or "").startswith("/start"):
                 return await handler(event, data)
@@ -753,6 +764,41 @@ async def cb_ans(c: CallbackQuery):
     await process_answer(uid, att, qr, letter)
 
 
+@user.callback_query(F.data == "rep")
+async def cb_reply_start(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(UserReply.text)
+    await c.answer()
+    await c.message.answer("💬 <b>Reply to the organizer</b>\n\nSend your reply now (text, photo or file).\n"
+                           "Send ❌ Cancel to stop.",
+                           reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="❌ Cancel")]],
+                                                            resize_keyboard=True))
+
+
+@user.message(UserReply.text)
+async def user_reply_send(m: Message, state: FSMContext):
+    uid = m.from_user.id
+    menu = main_menu(is_admin=uid in cfg.admins)
+    if (m.text or "").strip() in {"❌ Cancel", "❌ Bekor qilish"}:
+        await state.clear()
+        return await m.answer("❌ Cancelled.", reply_markup=menu)
+    await state.clear()
+    u = db.one("SELECT full_name FROM users WHERE tg_id=?", (uid,))
+    name = esc(u["full_name"]) if u else esc(m.from_user.full_name)
+    un = f"@{esc(m.from_user.username)}" if m.from_user.username else "no username"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✉️ Reply", callback_data=f"msg:{uid}")]])
+    sent = 0
+    for a in cfg.admins:
+        try:
+            await bot.send_message(a, f"💬 <b>Reply from {name}</b> ({un}) · <code>{uid}</code>")
+            await bot.copy_message(a, from_chat_id=m.chat.id, message_id=m.message_id, reply_markup=kb)
+            sent += 1
+        except Exception:
+            log.exception("Could not forward the reply to admin %s", a)
+    await m.answer("✅ Your reply was sent to the organizer." if sent
+                   else "❌ Sorry, your reply could not be delivered. Please try again later.", reply_markup=menu)
+
+
 @user.message(F.text & ~F.text.startswith("/") & ~F.text.in_(MENU_TEXTS | ADMIN_MENU_TEXTS))
 async def grid_answer(m: Message, state: FSMContext):
     if await state.get_state():
@@ -799,21 +845,52 @@ async def cmd_top(m: Message):
     rows = monthly_ranking(now().strftime("%Y-%m"))
     if not rows:
         return await m.answer("Leaderboard is empty.\n\n" + referrers_block(5))
-    text = "🏆 <b>Monthly TOP-20</b>\n\n" + top_lines(rows[:20])
+    text = ("🏆 <b>Monthly TOP-20</b>\n<i>Place — points · total solving time</i>\n\n"
+            + top_lines(rows[:20], show_time=True))
     for i, r in enumerate(rows, 1):
         if r["tg_id"] == m.from_user.id and i > 20:
-            text += f"\n…\n{i}. You — {r['pts']} pts"
+            text += f"\n…\n{i}. You — {r['pts']} pts · ⏱ {int(round(r['tm']))} sec"
     text += "\n\n" + referrers_block(5)
     await m.answer(text)
 
 
-@user.message(Command("week"))
-@user.message(F.text == BTN_WEEK)
-async def cmd_week(m: Message):
+def faster_top(limit=10):
+    """The fastest CORRECT solutions of the most recent question that has any. Returns (question, rows)."""
+    qr = db.one("""SELECT qq.* FROM questions qq WHERE qq.qdate <= ? AND EXISTS(
+                   SELECT 1 FROM attempts a WHERE a.question_id=qq.id AND a.correct=1 AND a.finished_at IS NOT NULL)
+                   ORDER BY qq.qdate DESC LIMIT 1""", (today(),))
+    if not qr:
+        return None, []
+    excluded = tuple(set(cfg.admins) | {BACKUP_ADMIN_ID})
+    ph = ",".join("?" * len(excluded))
+    rows = db.q(f"""SELECT u.full_name, a.time_spent, a.points FROM attempts a JOIN users u ON u.tg_id=a.user_id
+                    WHERE a.question_id=? AND a.correct=1 AND a.finished_at IS NOT NULL AND u.banned=0
+                    AND u.tg_id NOT IN ({ph})
+                    AND LOWER(COALESCE(u.full_name, '')) NOT LIKE '%admin%abu%'
+                    AND LOWER(COALESCE(u.username, '')) NOT LIKE '%admin%abu%'
+                    AND LOWER(COALESCE(u.full_name, '')) NOT LIKE '%abu%admin%'
+                    ORDER BY a.time_spent ASC, a.finished_at ASC LIMIT ?""", (qr["id"], *excluded, limit))
+    return qr, rows
+
+
+def faster_text(limit=10):
+    qr, rows = faster_top(limit)
+    if not qr or not rows:
+        return "⚡ <b>Faster TOP-10</b>\n\nNo correct solutions yet."
+    out = []
+    for i, r in enumerate(rows, 1):
+        mark = MEDALS[i - 1] if i <= 3 else f"{i}."
+        out.append(f"{mark} {esc(r['full_name'])} — ⏱ {r['time_spent']:.1f} sec · {r['points']} pts")
+    return (f"⚡ <b>Faster TOP-10</b> — Question #{qnum(qr)} ({qr['qdate']})\n"
+            "<i>The fastest correct solutions: time to solve · points</i>\n\n" + "\n".join(out))
+
+
+@user.message(Command("faster", "week"))
+@user.message(F.text.in_({BTN_WEEK, BTN_WEEK_OLD}))
+async def cmd_faster(m: Message):
     if not await need_user(m):
         return
-    rows = ranking(*week_bounds(), limit=10)
-    await m.answer("📅 <b>Weekly TOP-10</b>\n\n" + top_lines(rows) if rows else "No results this week yet.")
+    await m.answer(faster_text())
 
 
 @user.message(Command("invite"))
@@ -866,6 +943,10 @@ Questions are numbered #1, #2, #3 … in date order — use that number everywhe
 • <code>/broadcast text</code> — Send broadcast message to all users
 • <code>/backup</code> — Back up database
 • <code>/restore</code> — Restore database (from attached file)"""
+
+
+class MsgStates(StatesGroup):
+    text = State()
 
 
 class AdjustStates(StatesGroup):
@@ -1486,13 +1567,11 @@ async def a_export(m: Message, command: CommandObject):
 
 
 def _contact(r):
-    """@username if there is one (always opens), otherwise profile links by ID."""
+    """@username if there is one; otherwise use the ✉️ button (Telegram cannot open chats by ID)."""
     un = r["username"]
     if un:
         return f'<a href="https://t.me/{esc(un)}">@{esc(un)}</a>'
-    uid = r["tg_id"]
-    return (f'<a href="tg://user?id={uid}">💬 open chat</a> · '
-            f'<a href="tg://openmessage?user_id={uid}">alt link</a>')
+    return "no username → use ✉️"
 
 
 async def refresh_contacts(rows):
@@ -1534,11 +1613,18 @@ def admin_top_text(prefix, rows):
     return f"🏆 <b>Monthly TOP-20 ({prefix})</b>\n\n" + "\n".join(lines)
 
 
+def msg_buttons(rows):
+    """Numbered ✉️ buttons (same numbers as in the list): the bot delivers the admin's message to that user."""
+    btns = [InlineKeyboardButton(text=f"✉️ {i}", callback_data=f"msg:{r['tg_id']}") for i, r in enumerate(rows, 1)]
+    return [btns[i:i + 5] for i in range(0, len(btns), 5)]
+
+
 def admin_top_markup(prefix, rows):
     """Numbered buttons 1..N (same numbers as in the list) to deduct points from one user + the reset-all button."""
     btns = [InlineKeyboardButton(text=f"➖ {i}", callback_data=f"adjpick:{prefix}:{r['tg_id']}")
             for i, r in enumerate(rows, 1)]
     kb = [btns[i:i + 5] for i in range(0, len(btns), 5)]
+    kb += msg_buttons(rows)
     kb.append([InlineKeyboardButton(text="♻️ Reset points of these TOP-20 to 0", callback_data=f"t20ask:{prefix}")])
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
@@ -1550,8 +1636,8 @@ async def send_admin_top(m: Message, prefix=None):
         return await m.answer("Leaderboard is empty.", reply_markup=admin_menu())
     rows = await refresh_contacts(rows)
     text = (admin_top_text(prefix, rows)
-            + "\n\n💡 <i>If a chat link does not open, copy the ID and search it in Telegram.</i>"
-            + "\n➖ <i>Press a number to deduct points from that user.</i>")
+            + "\n\n➖ <i>Press a number to deduct points from that user.</i>"
+            + "\n✉️ <i>Press a number to send that user a message through the bot.</i>")
     await send_chunks(m, text, admin_top_markup(prefix, rows))
 
 
@@ -1596,6 +1682,40 @@ async def a_adj_amount(m: Message, state: FSMContext):
                    f"Now: <b>{total}</b> pts, place <b>{place}</b> ({prefix}).", reply_markup=admin_menu())
     await send_admin_top(m, prefix)
     await auto_backup(force=True)
+
+
+@admin.callback_query(F.data.startswith("msg:"))
+async def cb_msg_pick(c: CallbackQuery, state: FSMContext):
+    uid = int(c.data.split(":")[1])
+    u = db.one("SELECT full_name FROM users WHERE tg_id=?", (uid,))
+    if not u:
+        return await c.answer("User not found.", show_alert=True)
+    await state.clear()
+    await state.set_state(MsgStates.text)
+    await state.update_data(uid=uid)
+    await c.answer()
+    await c.message.answer(
+        f"✉️ <b>Message to {esc(u['full_name'])}</b>\n\nSend the message now (text, photo or file). "
+        "The bot will deliver it to this user, who can reply to you with one tap.\nSend ❌ Cancel to stop.",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="❌ Cancel")]], resize_keyboard=True))
+
+
+@admin.message(MsgStates.text)
+async def a_msg_send(m: Message, state: FSMContext):
+    uid = (await state.get_data()).get("uid")
+    await state.clear()
+    u = db.one("SELECT full_name FROM users WHERE tg_id=?", (uid,))
+    name = esc(u["full_name"]) if u else str(uid)
+    try:
+        await bot.send_message(uid, "📩 <b>Message from the SAT 800 League organizer:</b>")
+        await bot.copy_message(uid, from_chat_id=m.chat.id, message_id=m.message_id, reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="💬 Reply to the organizer", callback_data="rep")]]))
+    except TelegramForbiddenError:
+        return await m.answer(f"❌ {name} has blocked the bot, the message was not delivered.", reply_markup=admin_menu())
+    except Exception as e:
+        log.exception("Admin message failed")
+        return await m.answer(f"❌ Could not deliver the message to {name}: {esc(str(e))}", reply_markup=admin_menu())
+    await m.answer(f"✅ Message delivered to <b>{name}</b>.", reply_markup=admin_menu())
 
 
 @admin.message(F.text == BTN_ADMIN_TOP)
@@ -1678,7 +1798,8 @@ async def a_referrals(m: Message, command: CommandObject = None):
         star = "⭐ " if i <= 5 else ""
         lines.append(f"{star}{mark} <b>{esc(r['full_name'])}</b> — {r['c']} invited\n      {_contact(r)} · <code>{r['tg_id']}</code>")
     await send_chunks(m, f"👥 <b>TOP-{n} Inviters</b> (⭐ = top 5, added to the final exam)\n\n"
-                      + ("\n".join(lines) or "None yet"), admin_menu())
+                      + ("\n".join(lines) or "None yet") + "\n\n✉️ <i>Press a number to message that user through the bot.</i>",
+                      InlineKeyboardMarkup(inline_keyboard=msg_buttons(rows)) if rows else None)
 
 
 @admin.message(F.text == BTN_ADMIN_BROADCAST)
@@ -1753,10 +1874,10 @@ async def tick():
             await notify_admins(f"ℹ️ Only {reserve} queued question days left (keep at least 7).")
     if now().weekday() == 0 and mins >= 9 * 60 and db.get_kv("weekly") != t:
         db.set_kv("weekly", t)
-        rows = ranking(*week_bounds(now().date() - timedelta(days=7)), limit=10)
+        qr, rows = faster_top(10)
         if rows:
             try:
-                await bot.send_message(cfg.channel, "📅 <b>Weekly TOP-10</b>\n\n" + top_lines(rows))
+                await bot.send_message(cfg.channel, faster_text())
             except Exception:
                 log.exception("Failed to post to channel")
     await auto_backup()
@@ -1972,7 +2093,7 @@ async def main():
         BotCommand(command="today", description="Today's question"),
         BotCommand(command="me", description="My stats"),
         BotCommand(command="top", description="Monthly TOP-20"),
-        BotCommand(command="week", description="Weekly TOP-10"),
+        BotCommand(command="faster", description="Faster TOP-10"),
         BotCommand(command="invite", description="Invite link"),
         BotCommand(command="rules", description="Rules"),
         BotCommand(command="name", description="Change name")
