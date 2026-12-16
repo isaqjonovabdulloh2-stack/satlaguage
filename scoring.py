@@ -7,7 +7,7 @@ def calc_points(limit: int, elapsed: float, streak: int):
     """Return (base, speed, streak_bonus) for a correct answer."""
     remaining = max(0.0, limit - elapsed)
     speed = int(50 * remaining / limit + 0.5)
-    bonus = min(5 * (streak - 1), 25) if streak >= 2 else 0
+    bonus = 0   # no bonus for consecutive days
     return 100, speed, bonus
 
 
