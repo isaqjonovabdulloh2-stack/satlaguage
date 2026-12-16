@@ -458,7 +458,7 @@ async def close_question(qr):
     text = f"🔒 <b>Question #{qnum(qr)} Closed</b> ({qr['qdate']})\n\n✅ Correct answer: <b>{esc(' or '.join(accepted(qr)))}</b>"
     if top:
         text += "\n\n🏆 <b>Daily TOP-3</b>\n" + "\n".join(
-            f"{MEDALS[i]} {esc(r['full_name'])} — {r['points']} pts ({fmt_time(r['time_spent'])})"
+            f"{MEDALS[i]} {esc(r['full_name'])} — {r['points']} pts"
             for i, r in enumerate(top))
     if qr["solution_url"]:
         text += f"\n\n📹 Solution: {esc(qr['solution_url'])}"
@@ -845,11 +845,11 @@ async def cmd_top(m: Message):
     rows = monthly_ranking(now().strftime("%Y-%m"))
     if not rows:
         return await m.answer("Leaderboard is empty.\n\n" + referrers_block(5))
-    text = ("🏆 <b>Monthly TOP-20</b>\n<i>Place — points · total solving time</i>\n\n"
-            + top_lines(rows[:20], show_time=True))
+    adm = m.from_user.id in cfg.admins          # seconds are visible to admins only
+    text = ("🏆 <b>Monthly TOP-20</b>\n\n" + top_lines(rows[:20], show_time=adm))
     for i, r in enumerate(rows, 1):
         if r["tg_id"] == m.from_user.id and i > 20:
-            text += f"\n…\n{i}. You — {r['pts']} pts · ⏱ {int(round(r['tm']))} sec"
+            text += f"\n…\n{i}. You — {r['pts']} pts" + (f" · ⏱ {int(round(r['tm']))} sec" if adm else "")
     text += "\n\n" + referrers_block(5)
     await m.answer(text)
 
@@ -873,16 +873,17 @@ def faster_top(limit=10):
     return qr, rows
 
 
-def faster_text(limit=10):
+def faster_text(limit=10, show_time=False):
     qr, rows = faster_top(limit)
     if not qr or not rows:
         return "⚡ <b>Faster TOP-10</b>\n\nNo correct solutions yet."
     out = []
     for i, r in enumerate(rows, 1):
         mark = MEDALS[i - 1] if i <= 3 else f"{i}."
-        out.append(f"{mark} {esc(r['full_name'])} — ⏱ {r['time_spent']:.1f} sec · {r['points']} pts")
+        t = f"⏱ {r['time_spent']:.1f} sec · " if show_time else ""
+        out.append(f"{mark} {esc(r['full_name'])} — {t}{r['points']} pts")
     return (f"⚡ <b>Faster TOP-10</b> — Question #{qnum(qr)} ({qr['qdate']})\n"
-            "<i>The fastest correct solutions: time to solve · points</i>\n\n" + "\n".join(out))
+            "<i>The fastest correct solutions</i>\n\n" + "\n".join(out))
 
 
 @user.message(Command("faster", "week"))
@@ -890,7 +891,7 @@ def faster_text(limit=10):
 async def cmd_faster(m: Message):
     if not await need_user(m):
         return
-    await m.answer(faster_text())
+    await m.answer(faster_text(show_time=m.from_user.id in cfg.admins))
 
 
 @user.message(Command("invite"))
@@ -1609,7 +1610,7 @@ def admin_top_text(prefix, rows):
     lines = []
     for i, r in enumerate(rows, 1):
         mark = MEDALS[i - 1] if i <= 3 else f"{i}."
-        lines.append(f"{mark} <b>{esc(r['full_name'])}</b> — {r['pts']} pts\n      {_contact(r)} · <code>{r['tg_id']}</code>")
+        lines.append(f"{mark} <b>{esc(r['full_name'])}</b> — {r['pts']} pts · ⏱ {int(round(r['tm']))} sec\n      {_contact(r)} · <code>{r['tg_id']}</code>")
     return f"🏆 <b>Monthly TOP-20 ({prefix})</b>\n\n" + "\n".join(lines)
 
 
