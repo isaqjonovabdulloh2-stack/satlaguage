@@ -72,11 +72,12 @@ BTN_ADMIN_REF = "👥 TOP-5 Inviters (admin)"
 BTN_ADMIN_TO_USER = "👤 User Mode"
 BTN_ADMIN_HELP = "🛠 Help / Commands"
 BTN_USER_TO_ADMIN = "⚙️ Admin Panel"
+BTN_BC_FINISH = "✅ Finish"
 
 ADMIN_MENU_TEXTS = {
     BTN_ADMIN_ADD, BTN_ADMIN_QUEUE, BTN_ADMIN_STATS,
     BTN_ADMIN_BROADCAST, BTN_ADMIN_BACKUP, BTN_ADMIN_TO_USER, BTN_ADMIN_DEL, BTN_ADMIN_TOP, BTN_ADMIN_REF,
-    BTN_ADMIN_HELP, BTN_USER_TO_ADMIN, "❌ Cancel", "❌ Bekor qilish"
+    BTN_ADMIN_HELP, BTN_USER_TO_ADMIN, BTN_BC_FINISH, "❌ Cancel", "❌ Bekor qilish"
 }
 
 
@@ -941,13 +942,18 @@ Questions are numbered #1, #2, #3 … in date order — use that number everywhe
 • <code>/ban ID</code> / <code>/unban ID</code> — Ban or unban a user
 
 📢 <b>Broadcast & Backup:</b>
-• <code>/broadcast text</code> — Send broadcast message to all users
+• <b>📣 Broadcast</b> button (or <code>/broadcast</code>) — send any number of texts/PDFs/photos, then press <b>✅ Finish</b> to send them all to every user
+• <code>/broadcast text</code> — Quick one-line text broadcast
 • <code>/backup</code> — Back up database
 • <code>/restore</code> — Restore database (from attached file)"""
 
 
 class MsgStates(StatesGroup):
     text = State()
+
+
+class BroadcastStates(StatesGroup):
+    collecting = State()
 
 
 class AdjustStates(StatesGroup):
@@ -1803,32 +1809,95 @@ async def a_referrals(m: Message, command: CommandObject = None):
                       InlineKeyboardMarkup(inline_keyboard=msg_buttons(rows)) if rows else None)
 
 
-@admin.message(F.text == BTN_ADMIN_BROADCAST)
-async def a_btn_broadcast(m: Message):
-    await m.answer(
-        "📣 <b>Broadcast Message</b>\n\n"
-        "To broadcast a message to all users, send:\n"
-        "<code>/broadcast Your message here</code>\n\n"
-        "Or reply to any message with <code>/broadcast</code>.",
-        reply_markup=admin_menu()
+def broadcast_menu():
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=BTN_BC_FINISH)], [KeyboardButton(text="❌ Cancel")]],
+        resize_keyboard=True,
+        is_persistent=True,
     )
 
 
+async def _start_broadcast_collect(m: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(BroadcastStates.collecting)
+    await state.update_data(bc_msgs=[])
+    await m.answer(
+        "📣 <b>Broadcast</b>\n\n"
+        "Send me everything you want to broadcast: texts, PDFs, photos, videos... in any number and any order.\n"
+        f"When you are done, press <b>{BTN_BC_FINISH}</b> and all of it will be sent to every user.\n"
+        "Press ❌ Cancel to abort.",
+        reply_markup=broadcast_menu()
+    )
+
+
+async def _copy_retry(uid, chat_id, message_id):
+    for _ in range(3):
+        try:
+            await bot.copy_message(uid, chat_id, message_id)
+            return
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except TelegramBadRequest:  # this one message is unusable (deleted...): skip it, keep the rest
+            return
+
+
+@admin.message(F.text == BTN_ADMIN_BROADCAST)
+async def a_btn_broadcast(m: Message, state: FSMContext):
+    await _start_broadcast_collect(m, state)
+
+
+@admin.message(BroadcastStates.collecting, F.text == BTN_BC_FINISH)
+async def a_bc_finish(m: Message, state: FSMContext):
+    msgs = (await state.get_data()).get("bc_msgs", [])
+    await state.clear()
+    if not msgs:
+        return await m.answer("Nothing to send: you did not add any message.", reply_markup=admin_menu())
+    ids = [r["tg_id"] for r in db.q("SELECT tg_id FROM users WHERE banned=0")]
+    chat_id, admin_chat = m.chat.id, m.chat.id
+
+    async def send(uid):
+        for mid in msgs:  # keep the original order for every user
+            await _copy_retry(uid, chat_id, mid)
+
+    async def run():
+        ok = await broadcast(ids, send)
+        try:
+            await bot.send_message(admin_chat, f"✅ Broadcast finished: delivered to {ok} of {len(ids)} users.",
+                                   reply_markup=admin_menu())
+        except Exception:
+            pass
+
+    bg(run())
+    await m.answer(f"📣 Sending {len(msgs)} message(s) to {len(ids)} users started. I will tell you when it is done.",
+                   reply_markup=admin_menu())
+
+
+@admin.message(BroadcastStates.collecting)
+async def a_bc_collect(m: Message, state: FSMContext):
+    if m.text and (m.text in ADMIN_MENU_TEXTS or m.text.startswith("/")):
+        return await m.answer(f"Press <b>{BTN_BC_FINISH}</b> to send or ❌ Cancel to abort.")
+    data = await state.get_data()
+    msgs = data.get("bc_msgs", [])
+    msgs.append(m.message_id)
+    await state.update_data(bc_msgs=msgs)
+    await m.answer(f"➕ Added ({len(msgs)} in total). Send more, or press <b>{BTN_BC_FINISH}</b> to broadcast.")
+
+
 @admin.message(Command("broadcast"))
-async def a_broadcast(m: Message, command: CommandObject):
+async def a_broadcast(m: Message, command: CommandObject, state: FSMContext):
+    if not m.reply_to_message and not command.args:
+        return await _start_broadcast_collect(m, state)
     ids = [r["tg_id"] for r in db.q("SELECT tg_id FROM users WHERE banned=0")]
     if m.reply_to_message:
         src = m.reply_to_message
 
         async def send(uid):
             await bot.copy_message(uid, src.chat.id, src.message_id)
-    elif command.args:
+    else:
         text = command.args
 
         async def send(uid):
             await bot.send_message(uid, text)
-    else:
-        return await m.answer("Format: /broadcast text (or reply to a message)")
     bg(broadcast(ids, send))
     await m.answer(f"📣 Sending to {len(ids)} users started.", reply_markup=admin_menu())
 
